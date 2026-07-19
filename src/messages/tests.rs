@@ -1248,6 +1248,9 @@ fn test_notice_data_advisory() {
 
         // Neighboring codes are real errors, not advisories.
         for neighbor in [code - 1, code + 1] {
+            if DATA_ADVISORY_CODES.contains(&neighbor) {
+                continue;
+            }
             let notice = notice_with_code(neighbor);
             assert!(!notice.is_data_advisory(), "code {neighbor} should not be a data advisory");
             assert!(notice.is_error(), "code {neighbor} should be an error");

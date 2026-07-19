@@ -1129,12 +1129,14 @@ pub const SYSTEM_MESSAGE_CODES: [i32; 4] = [
 
 /// Data-advisory codes that TWS sends on a request which then proceeds
 /// normally. The request is *not* rejected — the advisory announces a
-/// fallback (delayed market data) and the requested data follows, so these
-/// are informational notices, not errors. Classifying them as errors would
-/// terminate the subscription before its data arrives.
+/// fallback/partial result and other requested data follows, so these are
+/// informational notices, not errors. Classifying them as errors would
+/// terminate the subscription before its remaining data arrives.
 /// - 10089: Requested market data requires additional subscription for API; delayed market data is available.
+/// - 10090: Part of requested market data is not subscribed; subscription-independent ticks remain active.
+/// - 10091: Part of requested market data requires an additional API subscription; other default ticks remain active.
 /// - 10167: Requested market data is not subscribed. Displaying delayed market data.
-pub const DATA_ADVISORY_CODES: [i32; 2] = [10089, 10167];
+pub const DATA_ADVISORY_CODES: [i32; 4] = [10089, 10090, 10091, 10167];
 
 /// Data-farm codes reporting a healthy connection ("…connection is OK").
 /// Subset of [`WARNING_CODE_RANGE`]; classified [`ConnectivityStatus::Ok`].
@@ -1187,7 +1189,7 @@ pub const HANDSHAKE_DECODE_FAILURE_CODE: i32 = -4;
 /// 2. [`Warning`](Self::Warning) — 2100..=2169.
 /// 3. [`SystemMessage`](Self::SystemMessage) — 1100, 1101, 1102, 1300.
 /// 4. [`OrderRejection`](Self::OrderRejection) — 200..=399, excluding 202 by precedence.
-/// 5. [`DataAdvisory`](Self::DataAdvisory) — [`DATA_ADVISORY_CODES`] (10089, 10167).
+/// 5. [`DataAdvisory`](Self::DataAdvisory) — [`DATA_ADVISORY_CODES`] (10089–10091, 10167).
 /// 6. [`Error`](Self::Error) — everything else.
 ///
 /// Marked `#[non_exhaustive]` so IBKR can introduce new code ranges without a
@@ -1362,10 +1364,10 @@ impl Notice {
 
     /// Returns `true` if this is a data advisory ([`DATA_ADVISORY_CODES`]).
     ///
-    /// Data advisories (codes 10089, 10167) announce that a request proceeded
-    /// with a fallback — delayed market data instead of real-time — rather
-    /// than failing. The requested data still follows, so the subscription
-    /// stays open and the notice is informational, not an error.
+    /// Data advisories (codes 10089–10091, 10167) announce that a request
+    /// proceeded with delayed or partial market data rather than failing.
+    /// Other requested data still follows, so the subscription stays open and
+    /// the notice is informational, not an error.
     pub fn is_data_advisory(&self) -> bool {
         DATA_ADVISORY_CODES.contains(&self.code)
     }
