@@ -393,7 +393,7 @@ pub struct Order {
     /// Don't use auto price for hedge.
     pub dont_use_auto_price_for_hedge: bool,
     /// Specifies the date to auto cancel the order.
-    pub auto_cancel_date: String, // TODO date object
+    pub auto_cancel_date: String,
     /// Specifies the initial order quantity to be filled.
     pub filled_quantity: f64,
     /// Identifies the reference future conId.
@@ -410,7 +410,7 @@ pub struct Order {
     pub parent_perm_id: Option<i64>,
     /// Accepts a list with parameters obtained from advancedOrderRejectJson.
     pub advanced_error_override: String,
-    /// Used by brokers and advisors when manually entering, modifying or cancelling orders at the direction of a client. Only used when allocating orders to specific groups or accounts. Excluding "All" group.
+    /// Used by brokers and advisors when manually entering an order request. Format should be “YYYYMMDD-HH:mm:ss” using UTC as the timezone value.
     pub manual_order_time: String,
     /// Defines the minimum trade quantity to fill. For IBKRATS orders.
     pub min_trade_qty: Option<i32>,
@@ -464,8 +464,8 @@ pub struct Order {
     pub discretionary_up_to_limit_price: bool,
     /// Specifies wether to use Price Management Algo. CTCI users only.
     pub use_price_mgmt_algo: bool,
-    /// Specifies the duration of the order. Format: yyyymmdd hh:mm:ss TZ. For GTD orders.
-    pub duration: Option<i32>, // TODO date object?
+    /// Indicates the duration of the order in seconds.
+    pub duration: Option<i32>,
     /// Value must be positive, and it is number of seconds that SMART order would be parked for at IBKRATS before being routed to exchange.
     pub post_to_ats: Option<i32>,
     /// Customer account information for completed orders.
