@@ -2,13 +2,17 @@
 
 use super::common::{decoders, encoders};
 use super::*;
-use crate::contracts::TagValue;
+use crate::client::ClientRequestBuilders;
+use crate::common::request_helpers::{self, expect_proto};
 use crate::messages::OutgoingMessages;
 use crate::subscriptions::Subscription;
-use crate::{server_versions, Client, Error};
+use crate::{Client, Error};
 
 impl Client {
     /// Requests an XML list of scanner parameters valid in TWS.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS sends no answer within 30 seconds, or within [`one_shot_timeout`](crate::ClientBuilder::one_shot_timeout) when set.
     ///
     /// # Examples
     ///
@@ -23,17 +27,22 @@ impl Client {
     /// }
     /// ```
     pub async fn scanner_parameters(&self) -> Result<String, Error> {
-        let request = encoders::encode_scanner_parameters()?;
-        let mut subscription = self.send_shared_request(OutgoingMessages::RequestScannerParameters, request).await?;
-
-        match subscription.next().await {
-            Some(Ok(message)) => decoders::decode_scanner_parameters(&message),
-            Some(Err(e)) => Err(e),
-            None => Err(Error::UnexpectedEndOfStream),
-        }
+        request_helpers::one_shot_shared(
+            self,
+            OutgoingMessages::RequestScannerParameters,
+            encoders::encode_scanner_parameters,
+            expect_proto(decoders::decode_scanner_parameters_proto),
+        )
+        .await
     }
 
     /// Starts a subscription to market scan results based on the provided parameters.
+    ///
+    /// # Errors
+    /// [`Error::Validation`] with [`ValidationError::InvalidField`](crate::builder::ValidationError::InvalidField)
+    /// if `subscription.instrument` or `subscription.scan_code` is blank, or
+    /// `subscription.number_of_rows` is `Some(0)`. TWS rejects a blank field and a row count of 0
+    /// with error 162.
     ///
     /// # Examples
     ///
@@ -45,15 +54,11 @@ impl Client {
     /// async fn main() {
     ///     let client = Client::connect("127.0.0.1:4002", 100).await.expect("connection failed");
     ///
-    ///     let mut sub = ScannerSubscription::default();
-    ///     sub.instrument = Some("STK".to_string());
+    ///     let mut sub = ScannerSubscription::new("STK", "TOP_PERC_GAIN");
     ///     sub.location_code = Some("STK.US.MAJOR".to_string());
-    ///     sub.scan_code = Some("TOP_PERC_GAIN".to_string());
-    ///
-    ///     let filter: Vec<ibapi::contracts::TagValue> = Vec::new();
     ///
     ///     let subscription = client
-    ///         .scanner_subscription(&sub, &filter)
+    ///         .scanner_subscription(&sub)
     ///         .await
     ///         .expect("scanner_subscription failed");
     ///
@@ -65,7 +70,7 @@ impl Client {
     ///                 for row in rows {
     ///                     println!(
     ///                         "rank: {}, symbol: {}",
-    ///                         row.rank, row.contract_details.contract.symbol
+    ///                         row.rank, row.contract.symbol
     ///                     );
     ///                 }
     ///             }
@@ -74,29 +79,10 @@ impl Client {
     ///     }
     /// }
     /// ```
-    pub async fn scanner_subscription(
-        &self,
-        subscription: &ScannerSubscription,
-        filter: &[TagValue],
-    ) -> Result<Subscription<Vec<ScannerData>>, Error> {
-        if !filter.is_empty() {
-            self.check_server_version(
-                server_versions::SCANNER_GENERIC_OPTS,
-                "It does not support API scanner subscription generic filter options.",
-            )?
-        }
-
-        let request_id = self.next_request_id();
-        let request = encoders::encode_scanner_subscription(request_id, subscription, filter)?;
-        let internal_subscription = self.send_request(request_id, request).await?;
-
-        Ok(Subscription::new_from_internal::<Vec<ScannerData>>(
-            internal_subscription,
-            self.message_bus.clone(),
-            Some(request_id),
-            None,
-            self.decoder_context(),
-        ))
+    pub async fn scanner_subscription(&self, subscription: &ScannerSubscription) -> Result<Subscription<Vec<ScannerData>>, Error> {
+        let builder = self.request();
+        let request = encoders::encode_scanner_subscription(builder.request_id(), subscription)?;
+        builder.send(request).await
     }
 }
 

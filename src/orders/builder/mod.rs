@@ -3,7 +3,7 @@ pub mod algo_helpers;
 pub mod condition_helpers;
 pub(crate) mod order_builder;
 pub(crate) mod types;
-mod validation;
+pub(crate) mod validation;
 
 // Feature-specific implementations
 #[cfg(feature = "sync")]
@@ -12,9 +12,7 @@ mod sync_impl;
 #[cfg(feature = "async")]
 mod async_impl;
 
-#[cfg(test)]
-mod tests;
-
+pub use crate::orders::OrderType;
 pub use algo_builders::{
     AccuDistrBuilder, AccumulateDistributeBuilder, AdaptiveBuilder, AdaptivePriority, AlgoParams, ArrivalPriceBuilder, BalanceImpactRiskBuilder,
     ClosePriceBuilder, DarkIceBuilder, MinimiseImpactBuilder, PctVolBuilder, PctVolPriceBuilder, PctVolSizeBuilder, PctVolTimeBuilder, RiskAversion,
@@ -25,4 +23,4 @@ pub use algo_helpers::{
     pct_vol_size, pct_vol_time, twap, vwap,
 };
 pub use condition_helpers::{execution, margin, percent_change, price, time, volume};
-pub use types::{AuctionType, OrderAnalysis, OrderType, Price, Quantity, TimeInForce, ValidationError};
+pub use types::{BracketPrices, CompeteAgainstBest, MidOffsets, TrailBy};

@@ -3,7 +3,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --features sync --example contract_details
+//! cargo run --no-default-features --features sync --example contract_details
 //! ```
 
 use ibapi::client::blocking::Client;
@@ -19,7 +19,7 @@ fn main() -> anyhow::Result<()> {
 
     let contract = Contract::stock("MSFT").build();
 
-    let results = client.contract_details(&contract)?;
+    let results = client.contract_details(&contract).fetch()?;
     for contract in results {
         println!("contract: {contract:?}");
     }

@@ -1,28 +1,78 @@
-use log::debug;
-
 use crate::client::blocking::{ClientRequestBuilders, Subscription};
+use crate::common::request_helpers::{self, empty_on_end_of_stream, expect_proto};
 use crate::contracts::{Contract, TagValue};
 use crate::messages::OutgoingMessages;
-use crate::protocol::{check_version, Features};
-use crate::{client::sync::Client, server_versions, Error};
+use crate::{client::sync::Client, Error};
 
 use super::common::{decoders, encoders};
-use super::{Bar, DepthMarketDataDescription, MarketDepthBuilder, MarketDepths, RealtimeBarsBuilder, TickByTickBuilder, TickTypes, WhatToShow};
+use super::{
+    Bar, DepthMarketDataDescription, GenericTick, MarketDataBuilder, MarketDepthBuilder, MarketDepths, RealtimeBarsBuilder, TickByTickBuilder,
+    TickTypes, WhatToShow,
+};
 use crate::market_data::{SmartDepth, TradingHours};
 use crate::subscriptions::StreamDecoder;
 
-// Validates that server supports the given request.
-pub(super) fn validate_tick_by_tick_request(client: &Client, _contract: &Contract, number_of_ticks: i32, ignore_size: bool) -> Result<(), Error> {
-    check_version(client.server_version(), Features::TICK_BY_TICK)?;
-
-    if number_of_ticks != 0 || ignore_size {
-        check_version(client.server_version(), Features::TICK_BY_TICK_IGNORE_SIZE)?;
+impl Client {
+    /// Returns a builder for a streaming level-1 market data subscription.
+    ///
+    /// Streams by default; `.snapshot()` switches to a one-shot request. See
+    /// [`MarketDataBuilder`] for the chained methods.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::market_data::realtime::{GenericTick, TickTypes};
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("AAPL").build();
+    ///
+    /// // Subscribe to real-time streaming data with specific tick types
+    /// let subscription = client.market_data(&contract)
+    ///     .generic_ticks([GenericTick::RT_VOLUME, GenericTick::SHORTABLE])
+    ///     .subscribe()
+    ///     .expect("subscription failed");
+    ///
+    /// for tick in subscription.iter_data() {
+    ///     match tick? {
+    ///         TickTypes::Price(price) => println!("Price: {price:?}"),
+    ///         TickTypes::Size(size) => println!("Size: {size:?}"),
+    ///         _ => {}
+    ///     }
+    /// }
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    ///
+    /// A one-shot snapshot, driven manually. To just collect the ticks and stop, prefer
+    /// [`MarketDataBuilder::fetch_snapshot`], which wraps this loop with a timeout and
+    /// returns a rejection as an error.
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    /// use ibapi::market_data::realtime::TickTypes;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("AAPL").build();
+    ///
+    /// let subscription = client.market_data(&contract)
+    ///     .snapshot()
+    ///     .subscribe()
+    ///     .expect("subscription failed");
+    ///
+    /// for tick in subscription.iter_data() {
+    ///     if let TickTypes::SnapshotEnd = tick? {
+    ///         println!("Snapshot complete");
+    ///         break;
+    ///     }
+    /// }
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    pub fn market_data<'a>(&'a self, contract: &'a Contract) -> MarketDataBuilder<'a, Self> {
+        MarketDataBuilder::new(self, contract)
     }
 
-    Ok(())
-}
-
-impl Client {
     /// Returns a builder for a real-time 5-second bar subscription.
     ///
     /// Defaults to `WhatToShow::Trades` and `TradingHours::Regular`. See
@@ -60,7 +110,9 @@ impl Client {
     /// Returns a builder for a tick-by-tick real-time subscription.
     ///
     /// Pick the tick stream with the terminal — `.last()` / `.all_last()` /
-    /// `.bid_ask(IgnoreSize)` / `.mid_point()`. See [`TickByTickBuilder`].
+    /// `.bid_ask(IgnoreSize)` / `.mid_point()`. `.history(n)` sets how many recent ticks
+    /// TWS replays before the live stream (defaults to 0); the subscription yields them first.
+    /// See [`TickByTickBuilder`].
     ///
     /// # Examples
     ///
@@ -73,7 +125,7 @@ impl Client {
     /// let contract = Contract::stock("AAPL").build();
     ///
     /// let quotes = client
-    ///     .tick_by_tick(&contract, 10)
+    ///     .tick_by_tick(&contract)
     ///     .bid_ask(IgnoreSize::No)
     ///     .expect("tick-by-tick bid/ask request failed");
     ///
@@ -84,14 +136,25 @@ impl Client {
     ///     }
     /// }
     /// ```
-    pub fn tick_by_tick<'a>(&'a self, contract: &'a Contract, number_of_ticks: i32) -> TickByTickBuilder<'a, Self> {
-        TickByTickBuilder::new(self, contract, number_of_ticks)
+    pub fn tick_by_tick<'a>(&'a self, contract: &'a Contract) -> TickByTickBuilder<'a, Self> {
+        TickByTickBuilder::new(self, contract)
     }
 
     /// Returns a builder for a level-2 market-depth (order book) subscription.
     ///
     /// Defaults to `SmartDepth::No`. See [`MarketDepthBuilder`] for the chained
-    /// methods.
+    /// methods, and [`MarketDepths`] for handling a book reset (317) and halt
+    /// (316).
+    ///
+    /// TWS limits how many depth requests can be open at once (error 309) and sends at most 10
+    /// rows a side on the instruments probed; see [the builder's limits](MarketDepthBuilder#limits).
+    ///
+    /// # Arguments
+    /// * `contract` - The [Contract] to request the order book for.
+    /// * `number_of_rows` - The number of rows (price levels) on each side of the book, at least 1.
+    ///   For 0, `subscribe()` returns [`Error::Validation`] without sending; TWS rejects 0 with
+    ///   error 321. TWS may send fewer rows than requested: see
+    ///   [the builder's limits](MarketDepthBuilder#limits).
     ///
     /// # Examples
     ///
@@ -119,11 +182,14 @@ impl Client {
     ///     }
     /// }
     /// ```
-    pub fn market_depth<'a>(&'a self, contract: &'a Contract, number_of_rows: i32) -> MarketDepthBuilder<'a, Self> {
+    pub fn market_depth<'a>(&'a self, contract: &'a Contract, number_of_rows: u16) -> MarketDepthBuilder<'a, Self> {
         MarketDepthBuilder::new(self, contract, number_of_rows)
     }
 
     /// Requests venues for which market data is returned to market_depth (those with market makers)
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS sends no answer within 30 seconds, or within [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout) when set.
     ///
     /// # Examples
     ///
@@ -137,26 +203,27 @@ impl Client {
     /// }
     /// ```
     pub fn market_depth_exchanges(&self) -> Result<Vec<DepthMarketDataDescription>, Error> {
-        check_version(self.server_version(), Features::REQ_MKT_DEPTH_EXCHANGES)?;
-
-        loop {
-            let request = encoders::encode_request_market_depth_exchanges()?;
-            let subscription = self.shared_request(OutgoingMessages::RequestMktDepthExchanges).send_raw(request)?;
-            let response = subscription.next();
-
-            match response {
-                Some(Ok(message)) => return decoders::decode_market_depth_exchanges(&message),
-                Some(Err(Error::ConnectionReset)) => {
-                    debug!("connection reset. retrying market_depth_exchanges");
-                    continue;
-                }
-                Some(Err(e)) => return Err(e),
-                None => return Ok(Vec::new()),
-            }
-        }
+        request_helpers::blocking::one_shot_shared(
+            self,
+            OutgoingMessages::RequestMktDepthExchanges,
+            encoders::encode_request_market_depth_exchanges,
+            expect_proto(decoders::decode_market_depth_exchanges_proto),
+        )
+        .or_else(empty_on_end_of_stream)
     }
 
-    /// Switches market data type returned from request_market_data requests to Live, Frozen, Delayed, or FrozenDelayed.
+    /// Switches the [`MarketDataType`](crate::market_data::MarketDataType) that later
+    /// [`market_data`](Self::market_data) requests return.
+    ///
+    /// TWS does not keep the type across reconnects. The client re-sends the
+    /// last type after every automatic reconnect, before the
+    /// [`Gap::Reconnected`](crate::subscriptions::Gap::Reconnected) event on
+    /// the notice stream, so a reconnect does not revert it to realtime.
+    ///
+    /// The type is kept even when this call returns `Err` (say, a write
+    /// refused while the session is down) and is sent on the next reconnect.
+    /// After an `Err`, call again to apply it to the current session; a
+    /// repeated call is harmless.
     ///
     /// # Arguments
     /// * `market_data_type` - Type of market data to retrieve.
@@ -174,25 +241,23 @@ impl Client {
     /// println!("market data switched: {market_data_type:?}");
     /// ```
     pub fn switch_market_data_type(&self, market_data_type: crate::market_data::MarketDataType) -> Result<(), Error> {
-        self.check_server_version(server_versions::REQ_MARKET_DATA_TYPE, "It does not support market data type requests.")?;
-
-        let message = crate::market_data::encoders::encode_request_market_data_type(market_data_type)?;
-        self.send_message(message)
+        let message = encoders::encode_request_market_data_type(market_data_type)?;
+        self.message_bus.send_market_data_type(&message)
     }
 }
 
-/// Subscribe to streaming level-1 market data for the given contract.
-pub fn market_data(
+pub(crate) fn market_data(
     client: &Client,
     contract: &Contract,
-    generic_ticks: &[&str],
+    generic_ticks: &[GenericTick],
     snapshot: bool,
     regulatory_snapshot: bool,
 ) -> Result<Subscription<TickTypes>, Error> {
     let builder = client.request();
     let request = encoders::encode_request_market_data(builder.request_id(), contract, generic_ticks, snapshot, regulatory_snapshot)?;
+    let context = client.decoder_context().with_snapshot(snapshot || regulatory_snapshot);
 
-    builder.send(request)
+    builder.send_with_context(request, context)
 }
 
 pub(crate) fn realtime_bars(
@@ -211,16 +276,10 @@ pub(crate) fn realtime_bars(
 pub(crate) fn market_depth(
     client: &Client,
     contract: &Contract,
-    number_of_rows: i32,
+    number_of_rows: u16,
     smart_depth: SmartDepth,
 ) -> Result<Subscription<MarketDepths>, Error> {
     let is_smart_depth = matches!(smart_depth, SmartDepth::Yes);
-    if is_smart_depth {
-        check_version(client.server_version(), Features::SMART_DEPTH)?;
-    }
-    if !contract.primary_exchange.is_empty() {
-        check_version(client.server_version(), Features::MKT_DEPTH_PRIM_EXCHANGE)?;
-    }
 
     let builder = client.request();
     let request = encoders::encode_request_market_depth(builder.request_id(), contract, number_of_rows, is_smart_depth)?;
@@ -231,13 +290,11 @@ pub(crate) fn tick_by_tick<T: StreamDecoder<T>>(
     client: &Client,
     contract: &Contract,
     tick_type: &str,
-    number_of_ticks: i32,
+    history: u16,
     ignore_size: bool,
 ) -> Result<Subscription<T>, Error> {
-    validate_tick_by_tick_request(client, contract, number_of_ticks, ignore_size)?;
-
     let builder = client.request();
-    let request = encoders::encode_tick_by_tick(builder.request_id(), contract, tick_type, number_of_ticks, ignore_size)?;
+    let request = encoders::encode_tick_by_tick(builder.request_id(), contract, tick_type, history, ignore_size)?;
     builder.send(request)
 }
 

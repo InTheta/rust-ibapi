@@ -10,14 +10,14 @@
 //! user-friendly interface for TWS and IB Gateway. Designed with simplicity in mind, it integrates smoothly into trading systems.
 //!
 //! **API Documentation:**
-//! * [TWS API Reference](https://interactivebrokers.github.io/tws-api/introduction.html) - Detailed technical documentation
+//! * [TWS API Reference](https://www.interactivebrokers.com/docs/tws-api/doc/introduction) - Detailed technical documentation
 //! * [IBKR Campus](https://ibkrcampus.com/ibkr-api-page/trader-workstation-api/) - IB's official learning platform
 //!
 //! This fully featured API enables the retrieval of account information, access to real-time and historical market data, order management,
 //! market scanning, and access to news and Wall Street Horizons (WSH) event data. Future updates will focus on bug fixes,
 //! maintaining parity with the official API, and enhancing usability.
 //!
-//! # Example
+//! # Examples
 //!
 //! Connect to TWS / IB Gateway and place a market order:
 //!
@@ -82,16 +82,29 @@ compile_error!(
     "You must enable at least one of the 'sync' or 'async' features to use this crate.\n\
      The 'async' feature is enabled by default; if you disabled default features, be sure to\n\
      opt back into either API:\n\
-         ibapi = { version = \"3.0\", default-features = false, features = [\"sync\"] }\n\
-         ibapi = { version = \"3.0\", default-features = false, features = [\"async\"] }\n\
+         ibapi = { version = \"6.0\", default-features = false, features = [\"sync\"] }\n\
+         ibapi = { version = \"6.0\", default-features = false, features = [\"async\"] }\n\
      You may also enable both to access the synchronous API under `client::blocking`."
 );
+
+// The derives emit bare `utoipa::` paths, so the selected utoipa major is
+// aliased to `utoipa` at the crate root. One major at a time: adding
+// `utoipa-<N>` takes precedence over older ones, e.g. the alias below becomes
+// `#[cfg(all(feature = "utoipa-6", not(feature = "utoipa-7")))]`, and the guard
+// `not(any(feature = "utoipa-6", feature = "utoipa-7"))`.
+#[cfg(all(feature = "utoipa", not(feature = "utoipa-6")))]
+compile_error!("the `utoipa` feature is internal; enable a `utoipa-<major>` feature such as `utoipa-6`");
+
+#[cfg(feature = "utoipa-6")]
+extern crate utoipa6 as utoipa;
 
 #[macro_use]
 mod macros;
 
 /// Describes items present in an account.
 pub mod accounts;
+
+pub mod builder;
 
 /// TWS API Client.
 ///
@@ -110,7 +123,7 @@ pub(crate) mod connection;
 /// other frames during the handshake, the startup callback receives them as
 /// typed [`StartupMessage`] values instead of having them discarded.
 ///
-/// # Example
+/// # Examples
 ///
 #[cfg_attr(
     feature = "async",
@@ -127,7 +140,7 @@ async fn main() {
         .address("127.0.0.1:4002")
         .client_id(100)
         .startup_callback(move |msg| if let StartupMessage::OpenOrder(o) = msg {
-            order_ids_clone.lock().unwrap().push(o.order_id);
+            order_ids_clone.lock().unwrap().push(o.order.order_id);
         })
         .connect()
         .await
@@ -152,7 +165,7 @@ fn main() {
         .address("127.0.0.1:4002")
         .client_id(100)
         .startup_callback(move |msg| if let StartupMessage::OpenOrder(o) = msg {
-            order_ids_clone.lock().unwrap().push(o.order_id);
+            order_ids_clone.lock().unwrap().push(o.order.order_id);
         })
         .connect()
         .expect("connection failed");
@@ -168,6 +181,12 @@ pub use connection::StartupMessage;
 pub(crate) mod common;
 
 pub use common::timezone::register_timezone_alias;
+pub use common::wire_time::WireTime;
+
+/// The time zone `Client::time_zone()` returns, and the `time_tz` trait that reads its name
+/// and converts times with it, re-exported so a caller needs no `time_tz` dependency of its
+/// own. A `time_tz` major version bump is a breaking change here.
+pub use time_tz::{TimeZone, Tz};
 
 /// Display groups subscription support
 pub mod display_groups;
@@ -188,6 +207,7 @@ pub mod market_data;
 pub(crate) mod messages;
 /// APIs for retrieving news data including articles, bulletins, and providers
 pub mod news;
+pub mod notices;
 /// Data types for building and placing orders.
 pub mod orders;
 /// APIs for working with the market scanner.
@@ -195,14 +215,11 @@ pub mod scanner;
 /// APIs for working with Wall Street Horizon: Earnings Calendar & Event Data.
 pub mod wsh;
 
-/// Server interaction tracing for debugging and monitoring
-pub mod trace;
-
 /// A prelude module for convenient importing of commonly used types.
 pub mod prelude;
 
-/// Protocol version checking and constants for TWS API features.
-pub mod protocol;
+/// Server version gates for features above the connection floor.
+pub(crate) mod protocol;
 
 /// Generated protobuf message types for the TWS API wire protocol.
 pub(crate) mod proto;
@@ -218,21 +235,12 @@ pub use client::Client;
 pub use client::ClientBuilder;
 
 #[doc(inline)]
-pub use messages::{ConnectivityStatus, IncomingMessages, Notice, NoticeCategory, OutgoingMessages};
+pub use transport::rate_limiter::RateLimiter;
+
+pub(crate) use messages::ToField;
 
 #[doc(inline)]
-pub use messages::{
-    DATA_ADVISORY_CODES, HANDSHAKE_DECODE_FAILURE_CODE, HANDSHAKE_UNKNOWN_FRAME_CODE, ORDER_CANCELLED_CODE, ORDER_REJECTION_CODE_RANGE,
-    SYSTEM_MESSAGE_CODES, WARNING_CODE_RANGE,
-};
-
-#[doc(hidden)]
-pub use messages::parser_registry;
-use std::sync::LazyLock;
-use time::{
-    format_description::{self, BorrowedFormatItem},
-    Date,
-};
+pub use messages::IncomingMessages;
 
 #[cfg(test)]
 pub(crate) mod stubs;
@@ -246,101 +254,3 @@ mod lib_tests;
 
 #[cfg(test)]
 pub(crate) mod testdata;
-
-// ToField
-
-pub(crate) trait ToField {
-    fn to_field(&self) -> String;
-}
-
-impl ToField for bool {
-    fn to_field(&self) -> String {
-        if *self {
-            String::from("1")
-        } else {
-            String::from("0")
-        }
-    }
-}
-
-impl ToField for String {
-    fn to_field(&self) -> String {
-        self.clone()
-    }
-}
-
-impl ToField for Option<String> {
-    fn to_field(&self) -> String {
-        encode_option_field(self)
-    }
-}
-
-impl ToField for &str {
-    fn to_field(&self) -> String {
-        <&str>::clone(self).to_string()
-    }
-}
-
-impl ToField for Option<&str> {
-    fn to_field(&self) -> String {
-        encode_option_field(self)
-    }
-}
-
-impl ToField for usize {
-    fn to_field(&self) -> String {
-        self.to_string()
-    }
-}
-
-impl ToField for i32 {
-    fn to_field(&self) -> String {
-        self.to_string()
-    }
-}
-
-impl ToField for Option<i32> {
-    fn to_field(&self) -> String {
-        encode_option_field(self)
-    }
-}
-
-impl ToField for f64 {
-    fn to_field(&self) -> String {
-        self.to_string()
-    }
-}
-
-impl ToField for Option<f64> {
-    fn to_field(&self) -> String {
-        encode_option_field(self)
-    }
-}
-
-fn date_format() -> Vec<BorrowedFormatItem<'static>> {
-    format_description::parse_borrowed::<2>("[year][month][day]").unwrap()
-}
-
-static DATE_FORMAT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(date_format);
-
-impl ToField for Date {
-    fn to_field(&self) -> String {
-        self.format(&DATE_FORMAT).unwrap()
-    }
-}
-
-impl ToField for Option<Date> {
-    fn to_field(&self) -> String {
-        encode_option_field(self)
-    }
-}
-
-fn encode_option_field<T: ToField>(val: &Option<T>) -> String {
-    match val {
-        Some(val) => val.to_field(),
-        None => String::from(""),
-    }
-}
-
-// max attempts to retry failed tws requests
-const MAX_RETRIES: i32 = 5;

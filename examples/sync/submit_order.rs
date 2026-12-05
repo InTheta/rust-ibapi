@@ -49,8 +49,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         OrderUpdate::OpenOrder(open_order) => {
                             println!(
-                                "[Monitor] Open Order {}: {} {} shares of {} @ {}",
-                                open_order.order_id,
+                                "[Monitor] Open Order {}: {} {} shares of {} @ {:?}",
+                                open_order.order.order_id,
                                 open_order.order.action,
                                 open_order.order.total_quantity,
                                 open_order.contract.symbol,
@@ -63,8 +63,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 execution.execution.side, execution.execution.shares, execution.execution.price, execution.execution.exchange
                             );
                         }
-                        OrderUpdate::CommissionReport(report) => {
-                            println!("[Monitor] Commission: ${} for execution {}", report.commission, report.execution_id);
+                        OrderUpdate::OrderBound(binding) => println!("Order binding: {binding:?}"),
+                        OrderUpdate::CommissionAndFeesReport(report) => {
+                            println!(
+                                "[Monitor] Commission: ${} for execution {}",
+                                report.commission_and_fees, report.execution_id
+                            );
                         }
                     }
                 }

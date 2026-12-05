@@ -9,7 +9,7 @@
 //! Make sure IB Gateway or TWS is running with API connections enabled, then run:
 //!
 //! ```bash
-//! cargo run --features async --example async_market_depth
+//! cargo run --example async_market_depth
 //! ```
 //!
 //! # Configuration
@@ -23,8 +23,11 @@ use std::sync::Arc;
 use futures::StreamExt;
 use ibapi::subscriptions::SubscriptionItemStreamExt;
 use ibapi::{
-    contracts::Contract,
-    market_data::{realtime::MarketDepths, SmartDepth},
+    contracts::{Contract, SecurityType},
+    market_data::{
+        realtime::{DepthOperation, DepthSide, MarketDepths},
+        SmartDepth,
+    },
     Client,
 };
 
@@ -46,7 +49,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     for exchange in exchanges.iter().take(5) {
         println!(
             "  {} - {} ({})",
-            exchange.exchange_name, exchange.security_type, exchange.service_data_type
+            exchange.exchange,
+            exchange.security_type.as_ref().map_or("", SecurityType::as_str),
+            exchange.service_data_type
         );
     }
 
@@ -70,39 +75,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match depth_update? {
             MarketDepths::MarketDepth(depth) => {
-                let side = if depth.side == 1 { "Bid" } else { "Ask" };
-                let operation = match depth.operation {
-                    0 => "Insert",
-                    1 => "Update",
-                    2 => "Delete",
-                    _ => "Unknown",
-                };
-
-                println!("Update #{}: {} {} at position {}", update_count, operation, side, depth.position);
+                println!(
+                    "Update #{}: {:?} {:?} at position {}",
+                    update_count, depth.operation, depth.side, depth.position
+                );
 
                 // Update our order book
-                if depth.side == 1 {
-                    // Bid
-                    match depth.operation {
-                        0 | 1 if depth.position < bid_book.len() as i32 => {
-                            bid_book[depth.position as usize] = Some((depth.price, depth.size));
-                        }
-                        2 if depth.position < bid_book.len() as i32 => {
-                            bid_book[depth.position as usize] = None;
-                        }
-                        _ => {}
+                let book = match depth.side {
+                    DepthSide::Bid => &mut bid_book,
+                    DepthSide::Ask => &mut ask_book,
+                    DepthSide::Unknown(_) => continue, // no book for a side this version does not model
+                };
+                match depth.operation {
+                    DepthOperation::Insert | DepthOperation::Update if depth.position < book.len() as i32 => {
+                        book[depth.position as usize] = Some((depth.price, depth.size));
                     }
-                } else {
-                    // Ask
-                    match depth.operation {
-                        0 | 1 if depth.position < ask_book.len() as i32 => {
-                            ask_book[depth.position as usize] = Some((depth.price, depth.size));
-                        }
-                        2 if depth.position < ask_book.len() as i32 => {
-                            ask_book[depth.position as usize] = None;
-                        }
-                        _ => {}
+                    DepthOperation::Delete if depth.position < book.len() as i32 => {
+                        book[depth.position as usize] = None;
                     }
+                    _ => {}
                 }
 
                 // Display current order book
@@ -132,13 +123,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             MarketDepths::MarketDepthL2(depth) => {
                 println!(
-                    "L2 Update: {} {} at {} - ${:.2} x {:.0}",
-                    depth.market_maker,
-                    if depth.side == 1 { "Bid" } else { "Ask" },
-                    depth.position,
-                    depth.price,
-                    depth.size
+                    "L2 Update: {} {:?} at {} - ${:.2} x {:.0}",
+                    depth.market_maker, depth.side, depth.position, depth.price, depth.size
                 );
+            }
+            MarketDepths::Reset => {
+                // TWS discarded its book: drop ours and rebuild from the rows that follow
+                println!("Book reset");
+                bid_book = [None; 5];
+                ask_book = [None; 5];
+            }
+            MarketDepths::Reroute(reroute) => {
+                println!("Request depth for contract {} on {} instead", reroute.contract_id, reroute.exchange);
             }
         }
     }

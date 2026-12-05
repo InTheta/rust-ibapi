@@ -82,7 +82,7 @@ pub struct HistoricalDataRequestBuilder {
     pub end_date: Option<OffsetDateTime>,
     pub duration: Duration,
     pub bar_size: BarSize,
-    pub what_to_show: Option<HistoricalWhatToShow>,
+    pub what_to_show: HistoricalWhatToShow,
     pub use_rth: bool,
     pub keep_up_to_date: bool,
 }
@@ -95,7 +95,7 @@ impl Default for HistoricalDataRequestBuilder {
             end_date: None,
             duration: Duration::days(1),
             bar_size: BarSize::Day,
-            what_to_show: None,
+            what_to_show: HistoricalWhatToShow::Trades,
             use_rth: false,
             keep_up_to_date: false,
         }
@@ -123,7 +123,7 @@ impl HistoricalDataRequestBuilder {
         self.bar_size = v;
         self
     }
-    pub fn what_to_show(mut self, v: Option<HistoricalWhatToShow>) -> Self {
+    pub fn what_to_show(mut self, v: HistoricalWhatToShow) -> Self {
         self.what_to_show = v;
         self
     }
@@ -143,14 +143,13 @@ impl RequestEncoder for HistoricalDataRequestBuilder {
 
     fn to_proto(&self) -> Self::Proto {
         let end_str = self.end_date.to_field();
-        let wts_str = self.what_to_show.to_field();
         proto::HistoricalDataRequest {
             req_id: Some(self.request_id),
             contract: Some(encode_contract(&self.contract)),
             end_date_time: some_str(&end_str),
             duration: Some(self.duration.to_field()),
             bar_size_setting: Some(self.bar_size.to_field()),
-            what_to_show: some_str(&wts_str),
+            what_to_show: Some(self.what_to_show.to_field()),
             use_rth: some_bool(self.use_rth),
             format_date: Some(DATE_FORMAT),
             keep_up_to_date: some_bool(self.keep_up_to_date),
@@ -247,7 +246,8 @@ pub struct HistogramDataRequestBuilder {
     pub request_id: i32,
     pub contract: Contract,
     pub use_rth: bool,
-    pub period: BarSize,
+    /// The period text on the wire, as TWS takes it (`"1 day"`).
+    pub period: String,
 }
 
 impl Default for HistogramDataRequestBuilder {
@@ -256,7 +256,7 @@ impl Default for HistogramDataRequestBuilder {
             request_id: TEST_REQ_ID_FIRST,
             contract: Contract::default(),
             use_rth: false,
-            period: BarSize::Day,
+            period: "1 day".into(),
         }
     }
 }
@@ -274,8 +274,8 @@ impl HistogramDataRequestBuilder {
         self.use_rth = v;
         self
     }
-    pub fn period(mut self, v: BarSize) -> Self {
-        self.period = v;
+    pub fn period(mut self, v: &str) -> Self {
+        self.period = v.into();
         self
     }
 }
@@ -289,15 +289,15 @@ impl RequestEncoder for HistogramDataRequestBuilder {
             req_id: Some(self.request_id),
             contract: Some(encode_contract(&self.contract)),
             use_rth: Some(self.use_rth),
-            time_period: Some(self.period.to_field()),
+            time_period: Some(self.period.clone()),
         }
     }
 }
 
-// Cancel builders (cancel_historical_data, cancel_historical_ticks,
-// cancel_histogram_data, cancel_head_timestamp) intentionally omitted: the
-// production cancel paths fire from subscription drop handlers and have no
-// per-test consumer that needs body verification.
+// Cancel builders intentionally omitted: the production cancel paths fire
+// from subscription drop handlers and have no per-test consumer that needs
+// body verification. The encoders are unit-tested in
+// historical/common/encoders_tests.rs.
 
 // =============================================================================
 // Realtime request builders
@@ -690,10 +690,6 @@ impl Default for HeadTimestampResponse {
 }
 
 impl HeadTimestampResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn head_timestamp(mut self, v: impl Into<String>) -> Self {
         self.head_timestamp = v.into();
         self
@@ -729,10 +725,6 @@ impl Default for HistoricalDataResponse {
 }
 
 impl HistoricalDataResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn bar(mut self, b: HistoricalDataBarFields) -> Self {
         self.bars.push(b);
         self
@@ -772,10 +764,6 @@ impl Default for HistoricalDataEndResponse {
 }
 
 impl HistoricalDataEndResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn start_date_str(mut self, v: impl Into<String>) -> Self {
         self.start_date_str = v.into();
         self
@@ -813,10 +801,6 @@ impl Default for HistoricalDataUpdateResponse {
 }
 
 impl HistoricalDataUpdateResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn bar(mut self, b: HistoricalDataBarFields) -> Self {
         self.bar = Some(b);
         self
@@ -876,10 +860,6 @@ impl Default for HistoricalScheduleResponse {
 }
 
 impl HistoricalScheduleResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn start_date_time(mut self, v: impl Into<String>) -> Self {
         self.start_date_time = v.into();
         self
@@ -919,21 +899,34 @@ impl ResponseProtoEncoder for HistoricalScheduleResponse {
     }
 }
 
+// Per-tick fixtures, shared by the historical ticks replies and `TickByTickResponse`: TWS sends
+// both as the same three proto messages.
+
+/// A `proto::HistoricalTick` (midpoint). The wire size is not decoded, so the fixture sends none.
 #[derive(Clone, Debug)]
-pub struct HistoricalTickMidFields {
+pub struct TickMidpointFields {
     pub time: i64,
     pub price: f64,
-    pub size: i32,
 }
 
-pub fn historical_tick_mid(time: i64, price: f64, size: i32) -> HistoricalTickMidFields {
-    HistoricalTickMidFields { time, price, size }
+pub fn tick_midpoint(time: i64, price: f64) -> TickMidpointFields {
+    TickMidpointFields { time, price }
+}
+
+impl TickMidpointFields {
+    pub fn to_proto(&self) -> proto::HistoricalTick {
+        proto::HistoricalTick {
+            time: Some(self.time),
+            price: Some(self.price),
+            size: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct HistoricalTicksResponse {
     pub request_id: i32,
-    pub ticks: Vec<HistoricalTickMidFields>,
+    pub ticks: Vec<TickMidpointFields>,
     pub done: bool,
 }
 
@@ -948,16 +941,8 @@ impl Default for HistoricalTicksResponse {
 }
 
 impl HistoricalTicksResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
-    pub fn tick(mut self, t: HistoricalTickMidFields) -> Self {
+    pub fn tick(mut self, t: TickMidpointFields) -> Self {
         self.ticks.push(t);
-        self
-    }
-    pub fn ticks(mut self, t: Vec<HistoricalTickMidFields>) -> Self {
-        self.ticks = t;
         self
     }
     pub fn done(mut self, v: bool) -> Self {
@@ -971,48 +956,38 @@ impl ResponseProtoEncoder for HistoricalTicksResponse {
     fn to_proto(&self) -> Self::Proto {
         proto::HistoricalTicks {
             req_id: Some(self.request_id),
-            historical_ticks: self
-                .ticks
-                .iter()
-                .map(|t| proto::HistoricalTick {
-                    time: Some(t.time),
-                    price: Some(t.price),
-                    size: Some(t.size.to_string()),
-                })
-                .collect(),
+            historical_ticks: self.ticks.iter().map(TickMidpointFields::to_proto).collect(),
             is_done: Some(self.done),
         }
     }
 }
 
+/// A `proto::HistoricalTickLast` (trade).
 #[derive(Clone, Debug)]
-pub struct HistoricalTickLastFields {
+pub struct TickLastFields {
     pub time: i64,
     pub past_limit: bool,
     pub unreported: bool,
     pub price: f64,
-    pub size: i32,
+    /// Raw `optional string` size wire value. `None` omits the field entirely.
+    pub size: Option<String>,
     pub exchange: String,
     pub special_conditions: String,
 }
 
-pub fn historical_tick_last(time: i64, price: f64, size: i32, exchange: impl Into<String>) -> HistoricalTickLastFields {
-    HistoricalTickLastFields {
+pub fn tick_last(time: i64, price: f64, size: f64, exchange: impl Into<String>) -> TickLastFields {
+    TickLastFields {
         time,
         past_limit: false,
         unreported: false,
         price,
-        size,
+        size: Some(size.to_string()),
         exchange: exchange.into(),
         special_conditions: String::new(),
     }
 }
 
-impl HistoricalTickLastFields {
-    pub fn past_limit(mut self, v: bool) -> Self {
-        self.past_limit = v;
-        self
-    }
+impl TickLastFields {
     pub fn unreported(mut self, v: bool) -> Self {
         self.unreported = v;
         self
@@ -1021,12 +996,25 @@ impl HistoricalTickLastFields {
         self.special_conditions = v.into();
         self
     }
+    pub fn to_proto(&self) -> proto::HistoricalTickLast {
+        proto::HistoricalTickLast {
+            time: Some(self.time),
+            tick_attrib_last: Some(proto::TickAttribLast {
+                past_limit: Some(self.past_limit),
+                unreported: Some(self.unreported),
+            }),
+            price: Some(self.price),
+            size: self.size.clone(),
+            exchange: Some(self.exchange.clone()),
+            special_conditions: Some(self.special_conditions.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct HistoricalTicksLastResponse {
     pub request_id: i32,
-    pub ticks: Vec<HistoricalTickLastFields>,
+    pub ticks: Vec<TickLastFields>,
     pub done: bool,
 }
 
@@ -1041,16 +1029,8 @@ impl Default for HistoricalTicksLastResponse {
 }
 
 impl HistoricalTicksLastResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
-    pub fn tick(mut self, t: HistoricalTickLastFields) -> Self {
+    pub fn tick(mut self, t: TickLastFields) -> Self {
         self.ticks.push(t);
-        self
-    }
-    pub fn ticks(mut self, t: Vec<HistoricalTickLastFields>) -> Self {
-        self.ticks = t;
         self
     }
     pub fn done(mut self, v: bool) -> Self {
@@ -1064,50 +1044,39 @@ impl ResponseProtoEncoder for HistoricalTicksLastResponse {
     fn to_proto(&self) -> Self::Proto {
         proto::HistoricalTicksLast {
             req_id: Some(self.request_id),
-            historical_ticks_last: self
-                .ticks
-                .iter()
-                .map(|t| proto::HistoricalTickLast {
-                    time: Some(t.time),
-                    tick_attrib_last: Some(proto::TickAttribLast {
-                        past_limit: Some(t.past_limit),
-                        unreported: Some(t.unreported),
-                    }),
-                    price: Some(t.price),
-                    size: Some(t.size.to_string()),
-                    exchange: Some(t.exchange.clone()),
-                    special_conditions: Some(t.special_conditions.clone()),
-                })
-                .collect(),
+            historical_ticks_last: self.ticks.iter().map(TickLastFields::to_proto).collect(),
             is_done: Some(self.done),
         }
     }
 }
 
+/// A `proto::HistoricalTickBidAsk`.
 #[derive(Clone, Debug)]
-pub struct HistoricalTickBidAskFields {
+pub struct TickBidAskFields {
     pub time: i64,
     pub bid_past_low: bool,
     pub ask_past_high: bool,
     pub price_bid: f64,
     pub price_ask: f64,
-    pub size_bid: i32,
-    pub size_ask: i32,
+    /// Raw `optional string` size wire value. `None` omits the field entirely.
+    pub size_bid: Option<String>,
+    /// Raw `optional string` size wire value. `None` omits the field entirely.
+    pub size_ask: Option<String>,
 }
 
-pub fn historical_tick_bid_ask(time: i64, price_bid: f64, price_ask: f64, size_bid: i32, size_ask: i32) -> HistoricalTickBidAskFields {
-    HistoricalTickBidAskFields {
+pub fn tick_bid_ask(time: i64, price_bid: f64, price_ask: f64, size_bid: f64, size_ask: f64) -> TickBidAskFields {
+    TickBidAskFields {
         time,
         bid_past_low: false,
         ask_past_high: false,
         price_bid,
         price_ask,
-        size_bid,
-        size_ask,
+        size_bid: Some(size_bid.to_string()),
+        size_ask: Some(size_ask.to_string()),
     }
 }
 
-impl HistoricalTickBidAskFields {
+impl TickBidAskFields {
     pub fn bid_past_low(mut self, v: bool) -> Self {
         self.bid_past_low = v;
         self
@@ -1116,12 +1085,25 @@ impl HistoricalTickBidAskFields {
         self.ask_past_high = v;
         self
     }
+    pub fn to_proto(&self) -> proto::HistoricalTickBidAsk {
+        proto::HistoricalTickBidAsk {
+            time: Some(self.time),
+            tick_attrib_bid_ask: Some(proto::TickAttribBidAsk {
+                bid_past_low: Some(self.bid_past_low),
+                ask_past_high: Some(self.ask_past_high),
+            }),
+            price_bid: Some(self.price_bid),
+            price_ask: Some(self.price_ask),
+            size_bid: self.size_bid.clone(),
+            size_ask: self.size_ask.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct HistoricalTicksBidAskResponse {
     pub request_id: i32,
-    pub ticks: Vec<HistoricalTickBidAskFields>,
+    pub ticks: Vec<TickBidAskFields>,
     pub done: bool,
 }
 
@@ -1136,16 +1118,8 @@ impl Default for HistoricalTicksBidAskResponse {
 }
 
 impl HistoricalTicksBidAskResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
-    pub fn tick(mut self, t: HistoricalTickBidAskFields) -> Self {
+    pub fn tick(mut self, t: TickBidAskFields) -> Self {
         self.ticks.push(t);
-        self
-    }
-    pub fn ticks(mut self, t: Vec<HistoricalTickBidAskFields>) -> Self {
-        self.ticks = t;
         self
     }
     pub fn done(mut self, v: bool) -> Self {
@@ -1159,21 +1133,7 @@ impl ResponseProtoEncoder for HistoricalTicksBidAskResponse {
     fn to_proto(&self) -> Self::Proto {
         proto::HistoricalTicksBidAsk {
             req_id: Some(self.request_id),
-            historical_ticks_bid_ask: self
-                .ticks
-                .iter()
-                .map(|t| proto::HistoricalTickBidAsk {
-                    time: Some(t.time),
-                    tick_attrib_bid_ask: Some(proto::TickAttribBidAsk {
-                        bid_past_low: Some(t.bid_past_low),
-                        ask_past_high: Some(t.ask_past_high),
-                    }),
-                    price_bid: Some(t.price_bid),
-                    price_ask: Some(t.price_ask),
-                    size_bid: Some(t.size_bid.to_string()),
-                    size_ask: Some(t.size_ask.to_string()),
-                })
-                .collect(),
+            historical_ticks_bid_ask: self.ticks.iter().map(TickBidAskFields::to_proto).collect(),
             is_done: Some(self.done),
         }
     }
@@ -1182,11 +1142,25 @@ impl ResponseProtoEncoder for HistoricalTicksBidAskResponse {
 #[derive(Clone, Debug)]
 pub struct HistogramDataEntryFields {
     pub price: f64,
-    pub size: i32,
+    /// Raw `optional string` size wire value. `None` omits the field entirely.
+    pub size: Option<String>,
 }
 
-pub fn histogram_entry(price: f64, size: i32) -> HistogramDataEntryFields {
-    HistogramDataEntryFields { price, size }
+pub fn histogram_entry(price: f64, size: f64) -> HistogramDataEntryFields {
+    HistogramDataEntryFields {
+        price,
+        size: Some(size.to_string()),
+    }
+}
+
+impl HistogramDataEntryFields {
+    /// Override the raw wire value — for sentinel, empty, malformed, or (with
+    /// `None`) absent-field fixtures. Takes the wire string verbatim, unlike the
+    /// entry-point fn which stringifies an `f64`.
+    pub fn size_wire(mut self, v: Option<&str>) -> Self {
+        self.size = v.map(str::to_string);
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1205,16 +1179,8 @@ impl Default for HistogramDataResponse {
 }
 
 impl HistogramDataResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn entry(mut self, e: HistogramDataEntryFields) -> Self {
         self.entries.push(e);
-        self
-    }
-    pub fn entries(mut self, e: Vec<HistogramDataEntryFields>) -> Self {
-        self.entries = e;
         self
     }
 }
@@ -1229,7 +1195,7 @@ impl ResponseProtoEncoder for HistogramDataResponse {
                 .iter()
                 .map(|e| proto::HistogramDataEntry {
                     price: Some(e.price),
-                    size: Some(e.size.to_string()),
+                    size: e.size.clone(),
                 })
                 .collect(),
         }
@@ -1287,8 +1253,9 @@ pub struct RealTimeBarTickResponse {
     pub high: f64,
     pub low: f64,
     pub close: f64,
-    pub volume: f64,
-    pub wap: f64,
+    /// `None` omits the field, as TWS does for non-TRADES bars.
+    pub volume: Option<f64>,
+    pub wap: Option<f64>,
     pub count: i32,
 }
 
@@ -1301,18 +1268,14 @@ impl Default for RealTimeBarTickResponse {
             high: 0.0,
             low: 0.0,
             close: 0.0,
-            volume: 0.0,
-            wap: 0.0,
+            volume: None,
+            wap: None,
             count: 0,
         }
     }
 }
 
 impl RealTimeBarTickResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn time(mut self, v: i64) -> Self {
         self.time = v;
         self
@@ -1325,11 +1288,11 @@ impl RealTimeBarTickResponse {
         self
     }
     pub fn volume(mut self, v: f64) -> Self {
-        self.volume = v;
+        self.volume = Some(v);
         self
     }
     pub fn wap(mut self, v: f64) -> Self {
-        self.wap = v;
+        self.wap = Some(v);
         self
     }
     pub fn count(mut self, v: i32) -> Self {
@@ -1349,216 +1312,38 @@ impl ResponseProtoEncoder for RealTimeBarTickResponse {
             high: Some(self.high),
             low: Some(self.low),
             close: Some(self.close),
-            volume: Some(self.volume.to_string()),
-            wap: Some(self.wap.to_string()),
+            volume: self.volume.map(|v| v.to_string()),
+            wap: self.wap.map(|v| v.to_string()),
             count: Some(self.count),
         }
     }
 }
 
+/// A `proto::TickByTickData` frame wrapping one of the per-tick fixtures. `tick_type` is the
+/// request's (`1` last, `2` all-last, `3` bid/ask, `4` midpoint); each entry point sets the
+/// one its tick implies.
 #[derive(Clone, Debug)]
-pub struct TradeTickResponse {
+pub struct TickByTickResponse {
     pub request_id: i32,
     pub tick_type: i32,
-    pub time: i64,
-    pub price: f64,
-    pub size: f64,
-    pub past_limit: bool,
-    pub unreported: bool,
-    pub exchange: String,
-    pub special_conditions: String,
+    pub tick: proto::tick_by_tick_data::Tick,
 }
 
-impl Default for TradeTickResponse {
-    fn default() -> Self {
-        Self {
-            request_id: TEST_REQ_ID_FIRST,
-            tick_type: 1,
-            time: 0,
-            price: 0.0,
-            size: 0.0,
-            past_limit: false,
-            unreported: false,
-            exchange: String::new(),
-            special_conditions: String::new(),
-        }
-    }
-}
-
-impl TradeTickResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
+impl TickByTickResponse {
     pub fn tick_type(mut self, v: i32) -> Self {
         self.tick_type = v;
         self
     }
-    pub fn time(mut self, v: i64) -> Self {
-        self.time = v;
-        self
-    }
-    pub fn price(mut self, v: f64) -> Self {
-        self.price = v;
-        self
-    }
-    pub fn size(mut self, v: f64) -> Self {
-        self.size = v;
-        self
-    }
-    pub fn attributes(mut self, past_limit: bool, unreported: bool) -> Self {
-        self.past_limit = past_limit;
-        self.unreported = unreported;
-        self
-    }
-    pub fn exchange(mut self, v: impl Into<String>) -> Self {
-        self.exchange = v.into();
-        self
-    }
-    pub fn special_conditions(mut self, v: impl Into<String>) -> Self {
-        self.special_conditions = v.into();
-        self
-    }
 }
 
-impl ResponseProtoEncoder for TradeTickResponse {
+impl ResponseProtoEncoder for TickByTickResponse {
     type Proto = proto::TickByTickData;
 
     fn to_proto(&self) -> Self::Proto {
         proto::TickByTickData {
             req_id: Some(self.request_id),
             tick_type: Some(self.tick_type),
-            tick: Some(proto::tick_by_tick_data::Tick::HistoricalTickLast(proto::HistoricalTickLast {
-                time: Some(self.time),
-                tick_attrib_last: Some(proto::TickAttribLast {
-                    past_limit: Some(self.past_limit),
-                    unreported: Some(self.unreported),
-                }),
-                price: Some(self.price),
-                size: Some(self.size.to_string()),
-                exchange: some_str(&self.exchange),
-                special_conditions: some_str(&self.special_conditions),
-            })),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct BidAskTickResponse {
-    pub request_id: i32,
-    pub time: i64,
-    pub bid_price: f64,
-    pub ask_price: f64,
-    pub bid_size: f64,
-    pub ask_size: f64,
-    pub bid_past_low: bool,
-    pub ask_past_high: bool,
-}
-
-impl Default for BidAskTickResponse {
-    fn default() -> Self {
-        Self {
-            request_id: TEST_REQ_ID_FIRST,
-            time: 0,
-            bid_price: 0.0,
-            ask_price: 0.0,
-            bid_size: 0.0,
-            ask_size: 0.0,
-            bid_past_low: false,
-            ask_past_high: false,
-        }
-    }
-}
-
-impl BidAskTickResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
-    pub fn time(mut self, v: i64) -> Self {
-        self.time = v;
-        self
-    }
-    pub fn quote(mut self, bid_price: f64, ask_price: f64, bid_size: f64, ask_size: f64) -> Self {
-        self.bid_price = bid_price;
-        self.ask_price = ask_price;
-        self.bid_size = bid_size;
-        self.ask_size = ask_size;
-        self
-    }
-    pub fn attributes(mut self, bid_past_low: bool, ask_past_high: bool) -> Self {
-        self.bid_past_low = bid_past_low;
-        self.ask_past_high = ask_past_high;
-        self
-    }
-}
-
-impl ResponseProtoEncoder for BidAskTickResponse {
-    type Proto = proto::TickByTickData;
-
-    fn to_proto(&self) -> Self::Proto {
-        proto::TickByTickData {
-            req_id: Some(self.request_id),
-            tick_type: Some(3),
-            tick: Some(proto::tick_by_tick_data::Tick::HistoricalTickBidAsk(proto::HistoricalTickBidAsk {
-                time: Some(self.time),
-                tick_attrib_bid_ask: Some(proto::TickAttribBidAsk {
-                    bid_past_low: Some(self.bid_past_low),
-                    ask_past_high: Some(self.ask_past_high),
-                }),
-                price_bid: Some(self.bid_price),
-                price_ask: Some(self.ask_price),
-                size_bid: Some(self.bid_size.to_string()),
-                size_ask: Some(self.ask_size.to_string()),
-            })),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct MidPointTickResponse {
-    pub request_id: i32,
-    pub time: i64,
-    pub mid_point: f64,
-}
-
-impl Default for MidPointTickResponse {
-    fn default() -> Self {
-        Self {
-            request_id: TEST_REQ_ID_FIRST,
-            time: 0,
-            mid_point: 0.0,
-        }
-    }
-}
-
-impl MidPointTickResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
-    pub fn time(mut self, v: i64) -> Self {
-        self.time = v;
-        self
-    }
-    pub fn mid_point(mut self, v: f64) -> Self {
-        self.mid_point = v;
-        self
-    }
-}
-
-impl ResponseProtoEncoder for MidPointTickResponse {
-    type Proto = proto::TickByTickData;
-
-    fn to_proto(&self) -> Self::Proto {
-        proto::TickByTickData {
-            req_id: Some(self.request_id),
-            tick_type: Some(4),
-            tick: Some(proto::tick_by_tick_data::Tick::HistoricalTickMidPoint(proto::HistoricalTick {
-                time: Some(self.time),
-                price: Some(self.mid_point),
-                size: Some("0".into()),
-            })),
+            tick: Some(self.tick.clone()),
         }
     }
 }
@@ -1654,10 +1439,6 @@ impl Default for TickPriceResponse {
 }
 
 impl TickPriceResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn tick_type(mut self, v: i32) -> Self {
         self.tick_type = v;
         self
@@ -1708,10 +1489,6 @@ impl Default for TickSizeResponse {
 }
 
 impl TickSizeResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn tick_type(mut self, v: i32) -> Self {
         self.tick_type = v;
         self
@@ -1752,10 +1529,6 @@ impl Default for TickStringResponse {
 }
 
 impl TickStringResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn tick_type(mut self, v: i32) -> Self {
         self.tick_type = v;
         self
@@ -1796,10 +1569,6 @@ impl Default for TickGenericResponse {
 }
 
 impl TickGenericResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
     pub fn tick_type(mut self, v: i32) -> Self {
         self.tick_type = v;
         self
@@ -1926,16 +1695,24 @@ pub fn realtime_bar_tick() -> RealTimeBarTickResponse {
     RealTimeBarTickResponse::default()
 }
 
-pub fn trade_tick() -> TradeTickResponse {
-    TradeTickResponse::default()
+fn tick_by_tick(tick_type: i32, tick: proto::tick_by_tick_data::Tick) -> TickByTickResponse {
+    TickByTickResponse {
+        request_id: TEST_REQ_ID_FIRST,
+        tick_type,
+        tick,
+    }
 }
 
-pub fn bid_ask_tick() -> BidAskTickResponse {
-    BidAskTickResponse::default()
+pub fn tick_by_tick_last_response(tick: TickLastFields) -> TickByTickResponse {
+    tick_by_tick(1, proto::tick_by_tick_data::Tick::HistoricalTickLast(tick.to_proto()))
 }
 
-pub fn mid_point_tick() -> MidPointTickResponse {
-    MidPointTickResponse::default()
+pub fn tick_by_tick_bid_ask_response(tick: TickBidAskFields) -> TickByTickResponse {
+    tick_by_tick(3, proto::tick_by_tick_data::Tick::HistoricalTickBidAsk(tick.to_proto()))
+}
+
+pub fn tick_by_tick_midpoint_response(tick: TickMidpointFields) -> TickByTickResponse {
+    tick_by_tick(4, proto::tick_by_tick_data::Tick::HistoricalTickMidPoint(tick.to_proto()))
 }
 
 pub fn market_depth_response() -> MarketDepthResponse {
@@ -1963,10 +1740,98 @@ pub fn tick_option_computation() -> TickOptionComputationResponse {
 }
 
 // Sentinel `*End` response (msg id 57) — same shape as AccountSummaryEnd etc.
-request_id_response_builder!(TickSnapshotEndResponse, "57", TickSnapshotEnd);
+request_id_response_builder!(TickSnapshotEndResponse, TickSnapshotEnd);
 
 pub fn tick_snapshot_end() -> TickSnapshotEndResponse {
     TickSnapshotEndResponse::default()
+}
+
+#[derive(Clone, Debug)]
+pub struct RerouteMarketDataResponse {
+    pub request_id: i32,
+    pub contract_id: i32,
+    pub exchange: String,
+}
+
+impl Default for RerouteMarketDataResponse {
+    fn default() -> Self {
+        Self {
+            request_id: TEST_REQ_ID_FIRST,
+            contract_id: 0,
+            exchange: String::new(),
+        }
+    }
+}
+
+impl RerouteMarketDataResponse {
+    pub fn contract_id(mut self, v: i32) -> Self {
+        self.contract_id = v;
+        self
+    }
+    pub fn exchange(mut self, v: impl Into<String>) -> Self {
+        self.exchange = v.into();
+        self
+    }
+}
+
+impl ResponseProtoEncoder for RerouteMarketDataResponse {
+    type Proto = proto::RerouteMarketDataRequest;
+
+    fn to_proto(&self) -> Self::Proto {
+        proto::RerouteMarketDataRequest {
+            req_id: Some(self.request_id),
+            con_id: Some(self.contract_id),
+            exchange: some_str(&self.exchange),
+        }
+    }
+}
+
+pub fn reroute_market_data() -> RerouteMarketDataResponse {
+    RerouteMarketDataResponse::default()
+}
+
+#[derive(Clone, Debug)]
+pub struct RerouteMarketDepthResponse {
+    pub request_id: i32,
+    pub contract_id: i32,
+    pub exchange: String,
+}
+
+impl Default for RerouteMarketDepthResponse {
+    fn default() -> Self {
+        Self {
+            request_id: TEST_REQ_ID_FIRST,
+            contract_id: 0,
+            exchange: String::new(),
+        }
+    }
+}
+
+impl RerouteMarketDepthResponse {
+    pub fn contract_id(mut self, v: i32) -> Self {
+        self.contract_id = v;
+        self
+    }
+    pub fn exchange(mut self, v: impl Into<String>) -> Self {
+        self.exchange = v.into();
+        self
+    }
+}
+
+impl ResponseProtoEncoder for RerouteMarketDepthResponse {
+    type Proto = proto::RerouteMarketDepthRequest;
+
+    fn to_proto(&self) -> Self::Proto {
+        proto::RerouteMarketDepthRequest {
+            req_id: Some(self.request_id),
+            con_id: Some(self.contract_id),
+            exchange: some_str(&self.exchange),
+        }
+    }
+}
+
+pub fn reroute_market_depth() -> RerouteMarketDepthResponse {
+    RerouteMarketDepthResponse::default()
 }
 
 #[derive(Clone, Debug, Default)]

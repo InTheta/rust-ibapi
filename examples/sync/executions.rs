@@ -3,7 +3,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --features sync --example executions
+//! cargo run --no-default-features --features sync --example executions
 //! ```
 
 use ibapi::client::blocking::Client;
@@ -16,18 +16,18 @@ fn main() -> anyhow::Result<()> {
         client_id: Some(32),
         ..Default::default()
     };
-    // filter.account_code = account_code.to_owned();
-    // filter.time = time.to_owned();
+    // filter.account = account.to_owned();
+    // filter.time = Some(time::macros::datetime!(2026-11-15 15:52 UTC));
     // filter.symbol = symbol.to_owned();
-    // filter.security_type = security_type.to_owned();
+    // filter.security_type = Some(ibapi::contracts::SecurityType::Stock);
     // filter.exchange = exchange.to_owned();
     // filter.side = Some(ibapi::orders::ExecutionFilterSide::Buy);
 
     let client = Client::connect("127.0.0.1:4002", 100)?;
 
     let subscription = client.executions(filter)?;
-    for execution in &subscription {
-        println!("{execution:?}")
+    for execution in subscription.iter_data() {
+        println!("{:?}", execution?);
     }
 
     Ok(())

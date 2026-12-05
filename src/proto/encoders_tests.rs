@@ -1,13 +1,65 @@
 use super::*;
 use crate::contracts::{Contract, Currency, Exchange, SecurityType, Symbol};
-use crate::orders::{Action, Order, TimeInForce};
+use crate::orders::{Order, ShortSaleSlot};
 
 #[test]
-fn test_encode_contract_basic() {
+fn encode_contract_sends_expiry_as_wire_text() {
+    use crate::contracts::Expiry;
+    // Unknown (a bond's zoned value) goes back byte for byte.
+    for raw in ["20261218", "202612", "20430504 16:00 Europe/London"] {
+        let contract = Contract {
+            last_trade_date_or_contract_month: Expiry::from_wire(raw),
+            ..Default::default()
+        };
+        assert_eq!(encode_contract(&contract).last_trade_date_or_contract_month.as_deref(), Some(raw));
+    }
+    // A hand-built empty Unknown is absent on the wire, as an unset field is.
+    for expiry in [None, Some(Expiry::Unknown(String::new()))] {
+        let contract = Contract {
+            last_trade_date_or_contract_month: expiry,
+            ..Default::default()
+        };
+        assert_eq!(encode_contract(&contract).last_trade_date_or_contract_month, None);
+    }
+}
+
+#[test]
+fn encode_contract_omits_unset_or_empty_sec_type() {
+    for security_type in [None, Some(SecurityType::Unknown(String::new()))] {
+        let contract = Contract {
+            security_type,
+            ..Default::default()
+        };
+        assert_eq!(encode_contract(&contract).sec_type, None);
+    }
+}
+
+#[test]
+fn encode_contract_omits_unset_or_zero_strike() {
+    // A strike of 0 is unset; sent, it matches no contract
+    // (docs/wire-facts/contracts.md#an-explicit-strike-00-matches-no-contract).
+    let cases = [
+        (None, None),
+        (Some(0.0), None),
+        (Some(-0.0), None),
+        (Some(150.0), Some(150.0)),
+        (Some(0.5), Some(0.5)),
+    ];
+    for (strike, expected) in cases {
+        let contract = Contract {
+            strike,
+            ..Default::default()
+        };
+        assert_eq!(encode_contract(&contract).strike, expected, "{strike:?}");
+    }
+}
+
+#[test]
+fn encode_contract_basic() {
     let contract = Contract {
         contract_id: 265598,
         symbol: Symbol::from("AAPL"),
-        security_type: SecurityType::Stock,
+        security_type: Some(SecurityType::Stock),
         exchange: Exchange::from("SMART"),
         primary_exchange: Exchange::from("NASDAQ"),
         currency: Currency::from("USD"),
@@ -28,25 +80,30 @@ fn test_encode_contract_basic() {
 }
 
 #[test]
-fn test_encode_contract_with_multiplier() {
-    let contract = Contract {
-        multiplier: "100".to_string(),
-        ..Default::default()
-    };
+fn encode_contract_omits_an_index_currency_left_unset() {
+    let unset = encode_contract(&Contract::index("SPX").on_exchange("CBOE").build());
+    assert_eq!(unset.currency, None);
+    assert_eq!(unset.exchange.as_deref(), Some("CBOE"));
 
-    let proto = encode_contract(&contract);
-    assert_eq!(proto.multiplier, Some(100.0));
+    let set = encode_contract(&Contract::index("DAX").on_exchange("EUREX").in_currency("EUR").build());
+    assert_eq!(set.currency.as_deref(), Some("EUR"));
 }
 
 #[test]
-fn test_encode_contract_empty_multiplier() {
-    let contract = Contract::default();
-    let proto = encode_contract(&contract);
-    assert!(proto.multiplier.is_none());
+fn encode_contract_sends_the_multiplier_as_set() {
+    // MBT and MET use 0.1 (docs/wire-facts/contracts.md#multiplier-is-fractional-mbt-and-met-use-01).
+    // A 0 is sent as set: unlike `strike`, the multiplier has no "0 is unset" rule.
+    for multiplier in [None, Some(100.0), Some(50.0), Some(0.1), Some(0.0)] {
+        let contract = Contract {
+            multiplier,
+            ..Default::default()
+        };
+        assert_eq!(encode_contract(&contract).multiplier, multiplier, "{multiplier:?}");
+    }
 }
 
 #[test]
-fn test_encode_delta_neutral() {
+fn encode_delta_neutral() {
     let dnc = contracts::DeltaNeutralContract {
         contract_id: 123,
         delta: 0.5,
@@ -65,177 +122,20 @@ fn test_encode_delta_neutral() {
 }
 
 #[test]
-fn test_encode_order_basic() {
-    let order = Order {
-        action: Action::Buy,
-        total_quantity: 100.0,
-        order_type: "LMT".to_string(),
-        limit_price: Some(150.0),
-        tif: TimeInForce::Day,
-        transmit: true,
-        ..Default::default()
-    };
-
-    let proto = encode_order(&order);
-
-    assert_eq!(proto.action.as_deref(), Some("BUY"));
-    assert_eq!(proto.total_quantity.as_deref(), Some("100"));
-    assert_eq!(proto.order_type.as_deref(), Some("LMT"));
-    assert_eq!(proto.lmt_price, Some(150.0));
-    assert_eq!(proto.tif.as_deref(), Some("DAY"));
-    assert_eq!(proto.transmit, Some(true));
-}
-
-#[test]
-fn test_encode_order_hedge_max_size() {
-    let order = Order {
-        hedge_max_size: Some(500),
-        ..Default::default()
-    };
-
-    let proto = encode_order(&order);
-
-    assert_eq!(proto.hedge_max_size, Some(500));
-}
-
-#[test]
-fn test_encode_order_deactivate() {
-    let order = Order {
-        deactivate: true,
-        ..Default::default()
-    };
-
-    let proto = encode_order(&order);
-
-    assert_eq!(proto.deactivate, Some(true));
-}
-
-#[test]
-fn test_encode_order_default_fields_omitted() {
-    let order = Order::default();
-    let proto = encode_order(&order);
-
-    assert!(proto.client_id.is_none());
-    assert!(proto.parent_id.is_none());
-    assert!(proto.block_order.is_none());
-    assert!(proto.hidden.is_none());
-    assert!(proto.all_or_none.is_none());
-    assert!(proto.hedge_max_size.is_none());
-    assert!(proto.deactivate.is_none());
-}
-
-#[test]
-fn test_encode_soft_dollar_tier_empty() {
-    let tier = SoftDollarTier::default();
-    assert!(encode_soft_dollar_tier(&tier).is_none());
-}
-
-#[test]
-fn test_encode_soft_dollar_tier_filled() {
-    let tier = SoftDollarTier {
-        name: "Tier1".to_string(),
-        value: "Val1".to_string(),
-        display_name: "Display1".to_string(),
-    };
-    let proto = encode_soft_dollar_tier(&tier).unwrap();
-    assert_eq!(proto.name.as_deref(), Some("Tier1"));
-    assert_eq!(proto.value.as_deref(), Some("Val1"));
-    assert_eq!(proto.display_name.as_deref(), Some("Display1"));
-}
-
-#[test]
-fn test_encode_condition_price() {
-    use crate::orders::conditions::{PriceCondition, TriggerMethod};
-    let cond = OrderCondition::Price(PriceCondition {
-        contract_id: 265598,
-        exchange: "SMART".to_string(),
-        price: 150.0,
-        trigger_method: TriggerMethod::Last,
-        is_more: true,
-        is_conjunction: true,
-    });
-
-    let proto = encode_condition(&cond);
-    assert_eq!(proto.r#type, Some(1));
-    assert_eq!(proto.is_conjunction_connection, Some(true));
-    assert_eq!(proto.is_more, Some(true));
-    assert_eq!(proto.con_id, Some(265598));
-    assert_eq!(proto.exchange.as_deref(), Some("SMART"));
-    assert_eq!(proto.price, Some(150.0));
-    assert_eq!(proto.trigger_method, Some(2)); // Last = 2
-}
-
-#[test]
-fn test_encode_condition_price_default_trigger_method_is_emitted() {
-    // TWS rejects ("Invalid value in field # 6127") if trigger_method is omitted.
-    use crate::orders::conditions::{PriceCondition, TriggerMethod};
-    let cond = OrderCondition::Price(PriceCondition {
-        contract_id: 265598,
-        exchange: "SMART".to_string(),
-        price: 150.0,
-        trigger_method: TriggerMethod::Default,
-        is_more: true,
-        is_conjunction: true,
-    });
-
-    let proto = encode_condition(&cond);
-    assert_eq!(proto.trigger_method, Some(0), "Default trigger_method must be emitted, not omitted");
-}
-
-#[test]
-fn test_encode_condition_time() {
-    use crate::orders::conditions::TimeCondition;
-    let cond = OrderCondition::Time(TimeCondition {
-        time: "20251230 14:30:00 US/Eastern".to_string(),
-        is_more: false,
-        is_conjunction: false,
-    });
-
-    let proto = encode_condition(&cond);
-    assert_eq!(proto.r#type, Some(3));
-    assert_eq!(proto.is_conjunction_connection, Some(false));
-    assert_eq!(proto.is_more, Some(false));
-    assert_eq!(proto.time.as_deref(), Some("20251230 14:30:00 US/Eastern"));
-}
-
-#[test]
-fn test_encode_execution_filter() {
-    let filter = orders::ExecutionFilter {
-        client_id: Some(1),
-        account_code: "DU123".to_string(),
-        time: "20240101 00:00:00".to_string(),
-        symbol: "AAPL".to_string(),
-        security_type: "STK".to_string(),
-        exchange: "SMART".to_string(),
-        side: Some(orders::ExecutionFilterSide::Buy),
-        last_n_days: 5,
-        specific_dates: vec!["20240101".to_string()],
-    };
-
-    let proto = encode_execution_filter(&filter);
-    assert_eq!(proto.client_id, Some(1));
-    assert_eq!(proto.acct_code.as_deref(), Some("DU123"));
-    assert_eq!(proto.symbol.as_deref(), Some("AAPL"));
-    assert_eq!(proto.side.as_deref(), Some("BUY"));
-    assert_eq!(proto.last_n_days, Some(5));
-    assert_eq!(proto.specific_dates, vec![20240101]);
-}
-
-#[test]
-fn test_some_str_empty() {
+fn some_str_empty() {
     assert!(some_str("").is_none());
     assert_eq!(some_str("hello"), Some("hello".to_string()));
 }
 
 #[test]
-fn test_some_display() {
+fn some_display_works() {
     assert!(some_display::<i32>(None).is_none());
     assert_eq!(some_display(Some(&42_i32)), Some("42".to_string()));
     assert_eq!(some_display(Some(&"text".to_string())), Some("text".to_string()));
 }
 
 #[test]
-fn test_tag_values_to_map() {
+fn tag_values_to_map_works() {
     let tags = vec![
         crate::contracts::TagValue {
             tag: "k1".to_string(),
@@ -249,4 +149,131 @@ fn test_tag_values_to_map() {
     let map = tag_values_to_map(&tags);
     assert_eq!(map.get("k1").unwrap(), "v1");
     assert_eq!(map.get("k2").unwrap(), "v2");
+}
+
+#[test]
+fn encode_combo_legs_pairs_each_leg_with_its_order_price() {
+    use crate::contracts::{ComboLeg, ComboLegOpenClose, LegAction};
+    use crate::orders::OrderComboLeg;
+
+    let contract = Contract {
+        combo_legs: vec![
+            ComboLeg {
+                contract_id: 1001,
+                ratio: 1,
+                action: LegAction::Buy,
+                exchange: "SMART".into(),
+                open_close: ComboLegOpenClose::Open,
+                short_sale_slot: ShortSaleSlot::ThirdParty {
+                    designated_location: "LOC".into(),
+                },
+                exempt_code: 7,
+            },
+            ComboLeg {
+                contract_id: 1002,
+                ratio: 2,
+                action: LegAction::SellShort,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    // Prices cover only the first leg: the second must go out without one.
+    let order = Order {
+        order_combo_legs: vec![OrderComboLeg { price: Some(1.25) }],
+        ..Default::default()
+    };
+
+    let legs = encode_combo_legs(&contract, Some(&order));
+
+    assert_eq!(
+        legs,
+        vec![
+            proto::ComboLeg {
+                con_id: Some(1001),
+                ratio: Some(1),
+                action: Some("BUY".into()),
+                exchange: Some("SMART".into()),
+                open_close: Some(1),
+                short_sales_slot: Some(2),
+                designated_location: Some("LOC".into()),
+                exempt_code: Some(7),
+                per_leg_price: Some(1.25),
+            },
+            proto::ComboLeg {
+                con_id: Some(1002),
+                ratio: Some(2),
+                action: Some("SSHORT".into()),
+                exchange: None,
+                open_close: None,
+                short_sales_slot: None,
+                designated_location: None,
+                exempt_code: None,
+                per_leg_price: None,
+            },
+        ]
+    );
+
+    let without_order = encode_combo_legs(&contract, None);
+    assert!(without_order.iter().all(|leg| leg.per_leg_price.is_none()), "no order, no per-leg price");
+}
+
+#[test]
+fn encode_combo_legs_sends_unknown_open_close_code_unchanged() {
+    use crate::contracts::{ComboLeg, ComboLegOpenClose};
+
+    let contract = Contract {
+        combo_legs: vec![ComboLeg {
+            open_close: ComboLegOpenClose::Unknown(7),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let legs = encode_combo_legs(&contract, None);
+
+    assert_eq!(legs[0].open_close, Some(7));
+}
+
+#[test]
+fn encode_combo_legs_short_sale_slot() {
+    use crate::contracts::ComboLeg;
+
+    // (slot, expected slot code, expected location)
+    let cases = [
+        (ShortSaleSlot::None, None, None),
+        (ShortSaleSlot::Broker, Some(1), None),
+        (
+            ShortSaleSlot::ThirdParty {
+                designated_location: "LOC".into(),
+            },
+            Some(2),
+            Some("LOC"),
+        ),
+        (
+            ShortSaleSlot::Unknown {
+                slot: 7,
+                designated_location: "L".into(),
+            },
+            Some(7),
+            Some("L"),
+        ),
+    ];
+    for (short_sale_slot, expected_slot, expected_location) in cases {
+        let contract = Contract {
+            combo_legs: vec![ComboLeg {
+                short_sale_slot: short_sale_slot.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let leg = &encode_combo_legs(&contract, None)[0];
+        assert_eq!(leg.short_sales_slot, expected_slot, "{short_sale_slot:?}");
+        assert_eq!(leg.designated_location.as_deref(), expected_location, "{short_sale_slot:?}");
+    }
+}
+
+#[test]
+fn encode_combo_legs_is_empty_for_a_plain_contract() {
+    assert!(encode_combo_legs(&Contract::default(), Some(&Order::default())).is_empty());
 }

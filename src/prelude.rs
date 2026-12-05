@@ -21,31 +21,36 @@
 //! ## Type naming: `BarSize` and `WhatToShow`
 //!
 //! Both `market_data::historical` and `market_data::realtime` define their own
-//! `BarSize` and `WhatToShow` enums (different variant sets — historical has 21
-//! `BarSize` variants and 10 `WhatToShow` variants; realtime has only `Sec5` and
-//! a 4-variant subset). Two canonical spellings depending on import style:
+//! `WhatToShow` enum (different variant sets — realtime's is a subset of
+//! historical's). Only `market_data::historical` has a `BarSize`; real-time
+//! bars are always 5 seconds. Two canonical spellings depending on import
+//! style:
 //!
 //! - **Prelude (flat) imports** — use the disambiguated names
-//!   `HistoricalBarSize` / `HistoricalWhatToShow` / `RealtimeBarSize` /
-//!   `RealtimeWhatToShow`. These are the canonical names for
-//!   `use ibapi::prelude::*;` callers.
+//!   `HistoricalBarSize` / `HistoricalWhatToShow` / `RealtimeWhatToShow`.
+//!   These are the canonical names for `use ibapi::prelude::*;` callers.
 //! - **Module-qualified imports** — use the short names directly:
 //!   `use ibapi::market_data::historical::{BarSize, WhatToShow};` or
-//!   `use ibapi::market_data::realtime::{BarSize, WhatToShow};`. The module
-//!   path provides the namespace; the short name is idiomatic Rust.
+//!   `use ibapi::market_data::realtime::WhatToShow;`. The module path
+//!   provides the namespace; the short name is idiomatic Rust.
 //!
 //! Both spellings refer to the same type — the prelude entries are `pub use`
 //! re-exports with `as` aliasing, not separate types.
 
 // Core client
+pub use crate::notices::{
+    CancelReply, ConnectivityStatus, DataFarm, DataFarmKind, DroppedFrame, LinkState, Notice, NoticeCategory, NoticeEvent, NoticeStream, TwsLink,
+};
 pub use crate::Client;
 pub use crate::ClientBuilder;
 pub use crate::Error;
-pub use crate::{ConnectivityStatus, Notice, NoticeCategory};
 
 // Contract types
-pub use crate::contracts::{BondIdentifier, ContractMonth, Currency, Cusip, Exchange, ExpirationDate, Isin, LegAction, OptionRight, Strike, Symbol};
-pub use crate::contracts::{Contract, SecurityType};
+pub use crate::contracts::{
+    BondIdentifier, ButterflyLegs, CollarLegs, ContractMonth, Currency, Cusip, Exchange, ExpirationDate, Expiry, IronCondorLegs, Isin, LegAction,
+    OptionRight, Strike, Symbol, TradingSession,
+};
+pub use crate::contracts::{Contract, ContractDetailsBuilder, OptionChainBuilder, SecurityType};
 
 // Market data types - historical
 pub use crate::market_data::historical::{
@@ -55,23 +60,35 @@ pub use crate::market_data::historical::{
 
 // Market data types - realtime
 pub use crate::market_data::realtime::{
-    BarSize as RealtimeBarSize, MarketDepthBuilder, TickByTickBuilder, TickTypes, WhatToShow as RealtimeWhatToShow,
+    GenericTick, MarketDataBuilder, MarketDepthBuilder, Quote, RealtimeBarsBuilder, TickByTickBuilder, TickTypes, WhatToShow as RealtimeWhatToShow,
 };
 pub use crate::market_data::{IgnoreSize, MarketDataType, SmartDepth, TradingHours};
 
 // Order types
-pub use crate::orders::{order_builder, Action, ExecutionFilter, ExecutionFilterSide, ExecutionSide, OrderUpdate, Orders, PlaceOrder};
+pub use crate::orders::{
+    order_builder, Action, ApiOnly, AutoBind, CompletedOrder, ExecutionFilter, ExecutionFilterSide, ExecutionSide, OrderCancel, OrderLookup,
+    OrderOutcome, OrderUpdate, Orders, PlaceOrder,
+};
 
 // Account types
 pub use crate::accounts::{
-    AccountSummaryResult, AccountSummaryTags, AccountUpdate, AccountUpdateMulti, FamilyCode, PnL, PnLSingle, PositionUpdate, PositionUpdateMulti,
+    AccountGroup, AccountId, AccountSummaryResult, AccountSummaryTags, AccountUpdate, AccountUpdateMulti, FamilyCode, LedgerOnly, ModelCode, PnL,
+    PnLSingle, PositionUpdate, PositionUpdateMulti,
 };
+pub use crate::contracts::ContractId;
+pub use crate::orders::OrderId;
 
 // Subscription types (canonical home: crate::subscriptions)
+#[cfg(feature = "sync")]
+pub use crate::subscriptions::SubscriptionItemIterExt;
 #[cfg(feature = "async")]
 pub use crate::subscriptions::SubscriptionItemStreamExt;
-pub use crate::subscriptions::{NoticeStream, Subscription, SubscriptionItem};
+pub use crate::subscriptions::{CollectError, Drained, Gap, Subscription, SubscriptionItem};
 
 // Async-specific imports
 #[cfg(feature = "async")]
 pub use futures::StreamExt;
+
+#[cfg(test)]
+#[path = "prelude_tests.rs"]
+mod tests;

@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Ok(OrderUpdate::OpenOrder(o)) => {
                     println!(
                         "[Monitor] open order {}: {} {} of {}",
-                        o.order_id, o.order.action, o.order.total_quantity, o.contract.symbol
+                        o.order.order_id, o.order.action, o.order.total_quantity, o.contract.symbol
                     );
                 }
                 Ok(OrderUpdate::ExecutionData(e)) => {
@@ -53,8 +53,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         e.execution.order_id, e.execution.side, e.execution.shares, e.execution.price
                     );
                 }
-                Ok(OrderUpdate::CommissionReport(r)) => {
-                    println!("[Monitor] commission: ${} for {}", r.commission, r.execution_id);
+                Ok(OrderUpdate::OrderBound(binding)) => println!("Order binding: {binding:?}"),
+                Ok(OrderUpdate::CommissionAndFeesReport(r)) => {
+                    println!("[Monitor] commission: ${} for {}", r.commission_and_fees, r.execution_id);
                 }
                 Err(e) => {
                     eprintln!("[Monitor] error: {e:?}");

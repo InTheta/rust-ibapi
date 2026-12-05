@@ -3,7 +3,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --features sync --example scanner_subscription_active_stocks
+//! cargo run --no-default-features --features sync --example scanner_subscription_active_stocks
 //! ```
 
 use ibapi::client::blocking::Client;
@@ -17,28 +17,29 @@ fn main() {
     let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
 
     let scanner_subscription = most_active_stocks(10);
-    let filter = Vec::new();
 
     let subscription = client
-        .scanner_subscription(&scanner_subscription, &filter)
+        .scanner_subscription(&scanner_subscription)
         .expect("request scanner parameters failed");
 
-    if let Some(Ok(scan_results)) = subscription.next_data() {
-        for scan_data in scan_results.iter() {
-            println!(
-                "rank: {}, contract_id: {}, symbol: {}",
-                scan_data.rank, scan_data.contract_details.contract.contract_id, scan_data.contract_details.contract.symbol
-            );
+    match subscription.next_data() {
+        Some(Ok(scan_results)) => {
+            for scan_data in scan_results.iter() {
+                println!(
+                    "rank: {}, contract_id: {}, symbol: {}",
+                    scan_data.rank, scan_data.contract.contract_id, scan_data.contract.symbol
+                );
+            }
         }
+        Some(Err(e)) => eprintln!("scanner error: {e}"),
+        None => eprintln!("scanner subscription ended without results"),
     }
 }
 
-fn most_active_stocks(number_of_rows: i32) -> scanner::ScannerSubscription {
+fn most_active_stocks(number_of_rows: u16) -> scanner::ScannerSubscription {
     scanner::ScannerSubscription {
-        number_of_rows,
-        instrument: Some("STK".to_string()),
+        number_of_rows: Some(number_of_rows),
         location_code: Some("STK.US.MAJOR".to_string()),
-        scan_code: Some("MOST_ACTIVE".to_string()),
-        ..Default::default()
+        ..scanner::ScannerSubscription::new("STK", "MOST_ACTIVE")
     }
 }

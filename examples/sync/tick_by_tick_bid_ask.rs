@@ -3,7 +3,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --features sync --example tick_by_tick_bid_ask
+//! cargo run --no-default-features --features sync --example tick_by_tick_bid_ask
 //! ```
 
 use std::time::Duration;
@@ -23,7 +23,7 @@ fn main() {
     let client = Client::connect(connection_string, 100).expect("connection failed");
 
     let contract = Contract::stock("NVDA").build();
-    let ticks = client.tick_by_tick(&contract, 0).bid_ask(IgnoreSize::No).expect("failed to get ticks");
+    let ticks = client.tick_by_tick(&contract).bid_ask(IgnoreSize::No).expect("failed to get ticks");
 
     println!(
         "streaming bid/ask price for security_type: {:?}, symbol: {}",

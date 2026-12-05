@@ -5,11 +5,11 @@ Comprehensive examples demonstrating the rust-ibapi library for Interactive Brok
 ## Quick Start
 
 ```bash
-# Synchronous examples (70+ available)
-cargo run --features sync --example server_time
+# Asynchronous examples (50+ available)  
+cargo run --example async_connect
 
-# Asynchronous examples (40+ available)  
-cargo run --features async --example connect
+# Synchronous examples (80+ available)
+cargo run --no-default-features --features sync --example server_time
 ```
 
 ## Prerequisites
@@ -26,12 +26,13 @@ cargo run --features async --example connect
 Examples are organized by execution mode:
 - `sync/` - Synchronous examples using threads and blocking calls
 - `async/` - Asynchronous examples using Tokio and async/await
-- Root directory - Utility and debugging tools
+- Root directory - Demos that need no gateway connection (`contract_builders`, `conditional_orders`) and tools (`replay_raw_capture`)
+- `wasi/` - Standalone crate: the async client in a `wasm32-wasip2` component, connecting through `ClientBuilder::connector`. Needs `wasmtime` and the `wasm32-wasip2` target; `cd examples/wasi && cargo run`
 
 Examples cover these functional areas:
 - **Core**: Connection, market data, historical data, orders, account management, contracts
 - **Advanced**: News, scanners, WSH events, options, trading strategies  
-- **Utilities**: Message recording, debugging tools, builder demonstrations
+- **Utilities**: Raw-capture replay, offline contract and order construction
 
 ## Key Differences: Sync vs Async
 
@@ -60,7 +61,7 @@ while let Some(tick) = stream.next().await {
 ## Common Issues
 
 1. **Connection Refused** - Ensure Gateway/TWS is running with API enabled
-2. **Client ID in Use** - Each connection needs unique ID  
+2. **Client ID in Use** - Each connection needs unique ID; see [troubleshooting](../docs/troubleshooting.md#client-id-already-in-use)  
 3. **No Market Data** - Verify market data subscriptions
 
 ## Environment Variables

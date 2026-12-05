@@ -1,6 +1,6 @@
 # Migration Guide: 2.x to 3.0
 
-Version 3.0 is a breaking release. This guide walks through the changes required to upgrade from `ibapi` 2.x to 3.0. For 1.x → 2.x, see [`MIGRATION.md`](../MIGRATION.md).
+Version 3.0 is a breaking release. This guide walks through the changes required to upgrade from `ibapi` 2.x to 3.0. For 1.x → 2.x, see [`MIGRATION.md`](../MIGRATION.md). Upgrading past 3.x? The 4.x breaking changes are covered separately in [`migration-4.0.md`](migration-4.0.md), and 5.0's in [`migration-5.0.md`](migration-5.0.md).
 
 ## Highlights
 
@@ -246,7 +246,7 @@ let warrant = ContractBuilder::new()
     .build()?;
 ```
 
-**Escape-hatch invariant.** Every `pub` field on `Contract` is settable on `ContractBuilder` (including `last_trade_date`, which servers overwrite on contract-details round-trips). A regression test at `src/contracts/common/contract_builder/tests.rs::setter_parity_with_contract_fields` enforces this — when a new `Contract` field lands without a corresponding setter, the test fails to compile.
+**Escape-hatch invariant.** Every `pub` field on `Contract` is settable on `ContractBuilder` (including `last_trade_date`, which servers overwrite on contract-details round-trips). A regression test at `src/contracts/common/contract_builder_tests.rs::setter_parity_with_contract_fields` enforces this — when a new `Contract` field lands without a corresponding setter, the test fails to compile.
 
 **Month-less futures (open `contract_details` query).** In 2.x you built a month-less futures contract with a struct literal (empty `last_trade_date_or_contract_month`) to enumerate every listing and resolve the front month yourself. In 3.0 the typed builder expresses this with `.any_month()` — `Contract::futures("ES").on_exchange("CME").any_month().build()`. The terminal is explicit on purpose: the type-state still rejects a *forgotten* month (`Contract::futures("ES").build()` does not compile).
 
@@ -310,7 +310,7 @@ If you match on the field, swap `if contract.right == "C"` for `if contract.righ
 
 ### 11. `Contract.security_id_type` typed as `Option<SecurityIdType>`
 
-`Contract.security_id_type` was `String` in 2.x (empty string meant "no identifier scheme"). In 3.0 it is typed as `Option<SecurityIdType>` — `None` on contracts without an external identifier, `Some(SecurityIdType::Isin)` / `::Cusip` / `::Sedol` / `::Ric` / `::Figi` when one is paired with `security_id`. The decoder rejects unknown wire values as `Error::Parse` rather than silently storing them as raw strings.
+`Contract.security_id_type` was `String` in 2.x (empty string meant "no identifier scheme"). In 3.0 it is typed as `Option<SecurityIdType>` — `None` on contracts without an external identifier, `Some(SecurityIdType::Isin)` / `::Cusip` / `::Sedol` / `::Ric` / `::Figi` when one is paired with `security_id`. The decoder rejects unknown wire values as `Error::Parse` rather than silently storing them as raw strings. (5.0 reverses this: unknown values decode as `SecurityIdType::Unknown(raw)`; see [migration-5.0.md §7](migration-5.0.md#7-securityidtype-gains-unknownstring-and-loses-copy).)
 
 `SecurityIdType` is `#[non_exhaustive]` (IBKR's catalogue grows over time) and implements `Display` returning the canonical uppercase wire string and `FromStr<Err = Error>`. `FromStr` is case-sensitive; lowercase forms now produce `Err`.
 
@@ -600,7 +600,7 @@ let mids   = client.historical_ticks(&contract, 100).starting(start).mid_point()
 let quotes = client.historical_ticks(&contract, 100).starting(start).bid_ask(IgnoreSize::No)?;
 ```
 
-The `ignore_size: bool` parameter (previously only valid for the bid/ask variant) is now an [`IgnoreSize`](https://docs.rs/ibapi/latest/ibapi/market_data/historical/enum.IgnoreSize.html) enum (`Yes` / `No`) and lives only on the `.bid_ask(...)` terminal where IBKR honors it. Other setters: `.ending(end)` to anchor at an end date, `.trading_hours(TradingHours)` to override the default `Regular`.
+The `ignore_size: bool` parameter (previously only valid for the bid/ask variant) is now an [`IgnoreSize`](https://docs.rs/ibapi/latest/ibapi/market_data/enum.IgnoreSize.html) enum (`Yes` / `No`) and lives only on the `.bid_ask(...)` terminal where IBKR honors it. Other setters: `.ending(end)` to anchor at an end date, `.trading_hours(TradingHours)` to override the default `Regular`.
 
 **Consuming the result changed too.** In 2.x the returned `TickSubscription<T>` yielded bare `T` and stashed any error in a private field with no accessor, so a short batch from a decode/transport error was indistinguishable from a normal end-of-data. In 3.0 it carries the same [`SubscriptionItem<T>`](#notification-handling-the-new-shape) envelope as `Subscription<T>`, so errors surface explicitly:
 
@@ -665,7 +665,7 @@ let sub = client
 Two date-spec styles are supported and mutually exclusive at the terminal:
 
 - **IBKR-native**: `.duration(D)` (defaults `end_date = None` → now) with optional `.ending(end)` to anchor a specific end date.
-- **Range** (convenience): `.between(start, end)` — computes duration internally and sets `end_date = end`.
+- **Range** (convenience): `.between(start, end)` — sets `end_date = end`, requests a duration that covers the range (IBKR counts durations in trading time), and drops bars outside `[start, end)`.
 
 Mixing the two (`.between` together with `.duration` or `.ending`) returns `Err(Error::InvalidArgument)` from the terminal. `.stream()` rejects builders that called `.ending(...)` or `.between(...)` — IBKR requires `end_date = None` for `keep_up_to_date = true`.
 
@@ -678,10 +678,10 @@ The `historical_data_streaming` method's `keep_up_to_date: bool` parameter is go
 `IgnoreSize` (introduced in PR #613 as part of the historical-ticks builder) was scoped to `ibapi::market_data::historical::IgnoreSize`. The same wire flag applies to realtime tick-by-tick subscriptions, so the enum was lifted to `ibapi::market_data::IgnoreSize` to share between both submodules.
 
 ```rust,ignore
-// v3 pre-#XXX
+// v3 pre-#617
 use ibapi::market_data::historical::IgnoreSize;
 
-// v3 ≥ #XXX
+// v3 ≥ #617
 use ibapi::market_data::IgnoreSize;
 ```
 

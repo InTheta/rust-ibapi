@@ -3,17 +3,18 @@
 //! This module provides ergonomic helper functions that return partially-built
 //! condition builders, enabling a fluent API for adding conditions to orders.
 //!
-//! # Example
+//! # Examples
 //!
 //! ```no_run
 //! use ibapi::orders::builder::{price, time, margin};
 //!
 //! // Create conditions using helper functions
 //! let price_cond = price(265598, "SMART").greater_than(150.0);
-//! let time_cond = time().greater_than("20251230 14:30:00 US/Eastern");
+//! let time_cond = time().greater_than(time::macros::datetime!(2025-12-30 14:30 -5));
 //! let margin_cond = margin().less_than(30);
 //! ```
 
+use crate::contracts::{ContractId, SecurityType};
 use crate::orders::conditions::*;
 use crate::orders::OrderCondition;
 
@@ -24,7 +25,7 @@ use crate::orders::OrderCondition;
 /// - `contract_id`: Contract identifier for the instrument to monitor
 /// - `exchange`: Exchange where the price is monitored
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::builder::price;
@@ -33,19 +34,31 @@ use crate::orders::OrderCondition;
 ///     .greater_than(150.0)
 ///     .build();
 /// ```
-pub fn price(contract_id: impl Into<i32>, exchange: impl Into<String>) -> PriceConditionBuilder {
-    PriceCondition::builder(contract_id.into(), exchange)
+///
+/// `contract_id` is anything that converts into [`ContractId`]: an integer literal,
+/// an `i32` or a `ContractId`. An order id is not a contract id:
+///
+/// ```compile_fail,E0277
+/// use ibapi::orders::builder::price;
+/// use ibapi::orders::OrderId;
+///
+/// let condition = price(OrderId::new(1), "SMART");
+/// ```
+pub fn price(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> PriceConditionBuilder {
+    PriceCondition::builder(contract_id, exchange)
 }
 
 /// Create a time condition builder.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::builder::time;
+/// use time::macros::datetime;
 ///
+/// // Sent in UTC: "20251230 19:30:00 UTC".
 /// let condition = time()
-///     .greater_than("20251230 14:30:00 US/Eastern")
+///     .greater_than(datetime!(2025-12-30 14:30 -5))
 ///     .build();
 /// ```
 pub fn time() -> TimeConditionBuilder {
@@ -54,7 +67,7 @@ pub fn time() -> TimeConditionBuilder {
 
 /// Create a margin condition builder.
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::builder::margin;
@@ -74,7 +87,7 @@ pub fn margin() -> MarginConditionBuilder {
 /// - `contract_id`: Contract identifier for the instrument to monitor
 /// - `exchange`: Exchange where volume is monitored
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::builder::volume;
@@ -83,7 +96,7 @@ pub fn margin() -> MarginConditionBuilder {
 ///     .greater_than(50_000_000)
 ///     .build();
 /// ```
-pub fn volume(contract_id: i32, exchange: impl Into<String>) -> VolumeConditionBuilder {
+pub fn volume(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> VolumeConditionBuilder {
     VolumeCondition::builder(contract_id, exchange)
 }
 
@@ -95,20 +108,21 @@ pub fn volume(contract_id: i32, exchange: impl Into<String>) -> VolumeConditionB
 /// # Parameters
 ///
 /// - `symbol`: Symbol of the contract
-/// - `security_type`: Security type (e.g., "STK", "OPT")
+/// - `security_type`: Security type (e.g., [`SecurityType::Stock`])
 /// - `exchange`: Exchange where execution is monitored
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
+/// use ibapi::contracts::SecurityType;
 /// use ibapi::orders::builder::execution;
 ///
-/// let condition = execution("MSFT", "STK", "SMART");
+/// let condition = execution("MSFT", SecurityType::Stock, "SMART");
 /// ```
-pub fn execution(symbol: impl Into<String>, security_type: impl Into<String>, exchange: impl Into<String>) -> OrderCondition {
+pub fn execution(symbol: impl Into<String>, security_type: SecurityType, exchange: impl Into<String>) -> OrderCondition {
     OrderCondition::Execution(ExecutionCondition {
         symbol: symbol.into(),
-        security_type: security_type.into(),
+        security_type: Some(security_type),
         exchange: exchange.into(),
         is_conjunction: true,
     })
@@ -121,7 +135,7 @@ pub fn execution(symbol: impl Into<String>, security_type: impl Into<String>, ex
 /// - `contract_id`: Contract identifier for the instrument to monitor
 /// - `exchange`: Exchange where price change is monitored
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::builder::percent_change;
@@ -130,7 +144,7 @@ pub fn execution(symbol: impl Into<String>, security_type: impl Into<String>, ex
 ///     .greater_than(2.0)
 ///     .build();
 /// ```
-pub fn percent_change(contract_id: i32, exchange: impl Into<String>) -> PercentChangeConditionBuilder {
+pub fn percent_change(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> PercentChangeConditionBuilder {
     PercentChangeCondition::builder(contract_id, exchange)
 }
 

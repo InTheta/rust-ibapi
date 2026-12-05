@@ -1,8 +1,8 @@
 pub(crate) mod contract_builder;
-pub(crate) mod decoders;
-pub(crate) mod encoders;
+pub(super) mod decoders;
+pub(super) mod encoders;
+pub(super) mod front_month;
 pub(crate) mod stream_decoders;
-pub(crate) mod verify;
 
 #[cfg(test)]
 pub(crate) mod test_tables;

@@ -1,18 +1,17 @@
 use std::time::Duration;
 
-use ibapi::client::blocking::Client;
 use ibapi::contracts::Contract;
+use ibapi::market_data::realtime::GenericTick;
 use ibapi::market_data::{IgnoreSize, MarketDataType, TradingHours};
 use ibapi::subscriptions::SubscriptionItem;
-use ibapi_test::{rate_limit, ClientId, GATEWAY};
+use ibapi_integration_sync::connect;
+use ibapi_test::ClientId;
 
 #[test]
 fn market_data_snapshot() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
     let subscription = client.market_data(&contract).snapshot().subscribe().expect("market_data snapshot failed");
 
@@ -29,10 +28,8 @@ fn market_data_snapshot() {
 #[test]
 fn market_data_streaming() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
     let subscription = client.market_data(&contract).subscribe().expect("market_data streaming failed");
 
@@ -43,14 +40,12 @@ fn market_data_streaming() {
 #[test]
 fn market_data_generic_ticks() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
     let subscription = client
         .market_data(&contract)
-        .generic_ticks(&["233"])
+        .generic_ticks([GenericTick::RT_VOLUME])
         .subscribe()
         .expect("market_data generic_ticks failed");
 
@@ -61,13 +56,10 @@ fn market_data_generic_ticks() {
 #[test]
 fn switch_market_data_type() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     client.switch_market_data_type(MarketDataType::Delayed).expect("switch to delayed failed");
 
-    rate_limit();
     client
         .switch_market_data_type(MarketDataType::Realtime)
         .expect("switch to realtime failed");
@@ -76,10 +68,8 @@ fn switch_market_data_type() {
 #[test]
 fn realtime_bars_trades() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
     let subscription = client
         .realtime_bars(&contract)
@@ -95,12 +85,10 @@ fn realtime_bars_trades() {
 #[test]
 fn tick_by_tick_all_last() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
-    let subscription = client.tick_by_tick(&contract, 0).all_last().expect("tick_by_tick_all_last failed");
+    let subscription = client.tick_by_tick(&contract).all_last().expect("tick_by_tick_all_last failed");
 
     if let Some(Ok(SubscriptionItem::Data(trade))) = subscription.next_timeout(Duration::from_secs(15)) {
         assert!(trade.price > 0.0, "trade price should be positive");
@@ -110,44 +98,38 @@ fn tick_by_tick_all_last() {
 #[test]
 fn tick_by_tick_bid_ask() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
     let subscription = client
-        .tick_by_tick(&contract, 0)
+        .tick_by_tick(&contract)
         .bid_ask(IgnoreSize::No)
         .expect("tick_by_tick_bid_ask failed");
 
     if let Some(Ok(SubscriptionItem::Data(tick))) = subscription.next_timeout(Duration::from_secs(15)) {
-        assert!(tick.bid_price > 0.0, "bid price should be positive");
-        assert!(tick.ask_price > 0.0, "ask price should be positive");
+        assert!(tick.price_bid > 0.0, "bid price should be positive");
+        assert!(tick.price_ask > 0.0, "ask price should be positive");
     }
 }
 
 #[test]
 fn tick_by_tick_midpoint() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
-    let subscription = client.tick_by_tick(&contract, 0).mid_point().expect("tick_by_tick_midpoint failed");
+    let subscription = client.tick_by_tick(&contract).mid_point().expect("tick_by_tick_midpoint failed");
 
     if let Some(Ok(SubscriptionItem::Data(mp))) = subscription.next_timeout(Duration::from_secs(15)) {
-        assert!(mp.mid_point > 0.0, "midpoint should be positive");
+        assert!(mp.price > 0.0, "midpoint should be positive");
     }
 }
 
 #[test]
 fn market_depth_exchanges() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let exchanges = client.market_depth_exchanges().expect("market_depth_exchanges failed");
 
     assert!(!exchanges.is_empty(), "expected non-empty exchange list");
@@ -156,10 +138,8 @@ fn market_depth_exchanges() {
 #[test]
 fn market_depth_receives_data() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
     let subscription = client.market_depth(&contract, 5).subscribe().expect("market_depth failed");
 

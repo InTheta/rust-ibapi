@@ -1,37 +1,75 @@
 //! Table-driven test data for accounts module tests
 
-#[allow(unused_imports)]
-use crate::accounts::types::*;
-use crate::server_versions;
+use crate::accounts::{AccountId, AccountUpdatesMultiBuilder, ModelCode, PnLBuilder, PnLSingleBuilder, PositionsMultiBuilder};
+use crate::contracts::ContractId;
 
-/// Test case for server version compatibility checking
-#[derive(Debug, Clone)]
-pub struct VersionTestCase {
-    pub function_name: &'static str,
-    pub required_version: i32,
+/// Applies a table row's optional filters through the builders' real setters, the
+/// `if let` a caller holding an `Option` writes.
+pub trait OptionalFilters: Sized {
+    fn with_filters(self, account: Option<&AccountId>, model_code: Option<&ModelCode>) -> Self;
 }
 
-#[cfg(feature = "sync")]
+/// Applies a table row's optional model code through the builder's real setter.
+pub trait OptionalModelCode: Sized {
+    fn with_model_code(self, model_code: Option<&ModelCode>) -> Self;
+}
+
+impl<C> OptionalFilters for PositionsMultiBuilder<'_, C> {
+    fn with_filters(mut self, account: Option<&AccountId>, model_code: Option<&ModelCode>) -> Self {
+        if let Some(account) = account {
+            self = self.account(account);
+        }
+        if let Some(model_code) = model_code {
+            self = self.model_code(model_code);
+        }
+        self
+    }
+}
+
+impl<C> OptionalFilters for AccountUpdatesMultiBuilder<'_, C> {
+    fn with_filters(mut self, account: Option<&AccountId>, model_code: Option<&ModelCode>) -> Self {
+        if let Some(account) = account {
+            self = self.account(account);
+        }
+        if let Some(model_code) = model_code {
+            self = self.model_code(model_code);
+        }
+        self
+    }
+}
+
+impl<C> OptionalModelCode for PnLBuilder<'_, C> {
+    fn with_model_code(self, model_code: Option<&ModelCode>) -> Self {
+        match model_code {
+            Some(model_code) => self.model_code(model_code),
+            None => self,
+        }
+    }
+}
+
+impl<C> OptionalModelCode for PnLSingleBuilder<'_, C> {
+    fn with_model_code(self, model_code: Option<&ModelCode>) -> Self {
+        match model_code {
+            Some(model_code) => self.model_code(model_code),
+            None => self,
+        }
+    }
+}
+
 /// Test case for contract ID edge cases
 #[derive(Debug, Clone)]
 pub struct ContractIdTestCase {
     pub description: &'static str,
     pub contract_id: ContractId,
-    #[allow(dead_code)]
-    pub expected_pattern: String,
 }
 
-#[cfg(feature = "sync")]
 /// Test case for PnL parameter combinations
 #[derive(Debug, Clone)]
 pub struct PnLTestCase {
     pub description: &'static str,
     pub model_code: Option<String>,
-    #[allow(dead_code)]
-    pub expected_pattern: &'static str,
 }
 
-#[cfg(feature = "sync")]
 /// Test case for positions multi parameter combinations
 #[derive(Debug, Clone)]
 pub struct PositionsMultiTestCase {
@@ -48,24 +86,18 @@ pub struct AccountSummaryTagTestCase {
     pub tags: Vec<&'static str>,
     #[cfg_attr(not(feature = "async"), allow(dead_code))]
     pub expected_tag_encoding: Option<&'static str>,
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "sync"), allow(dead_code))]
     pub should_succeed: bool,
     pub expect_responses: bool,
 }
 
-#[cfg(feature = "sync")]
 /// Test case for subscription lifecycle testing
 #[derive(Debug, Clone)]
 pub struct SubscriptionLifecycleTestCase {
     pub description: &'static str,
     pub subscription_type: SubscriptionType,
-    #[allow(dead_code)]
-    pub expected_subscribe_pattern: &'static str,
-    #[allow(dead_code)]
-    pub expected_cancel_pattern: &'static str,
 }
 
-#[cfg(feature = "sync")]
 /// Types of subscriptions for lifecycle testing
 #[derive(Debug, Clone)]
 pub enum SubscriptionType {
@@ -90,110 +122,61 @@ pub enum SubscriptionType {
 }
 
 // =============================================================================
-// Static Test Data Tables
-// =============================================================================
-
-/// Server version test cases
-pub const VERSION_TEST_CASES: &[VersionTestCase] = &[
-    VersionTestCase {
-        function_name: "PnL",
-        required_version: server_versions::PNL,
-    },
-    VersionTestCase {
-        function_name: "PnL Single",
-        required_version: server_versions::REALIZED_PNL,
-    },
-    VersionTestCase {
-        function_name: "Account Summary",
-        required_version: server_versions::ACCOUNT_SUMMARY,
-    },
-    VersionTestCase {
-        function_name: "Positions Multi",
-        required_version: server_versions::MODELS_SUPPORT,
-    },
-    VersionTestCase {
-        function_name: "Account Updates Multi",
-        required_version: server_versions::MODELS_SUPPORT,
-    },
-    VersionTestCase {
-        function_name: "Family Codes",
-        required_version: server_versions::REQ_FAMILY_CODES,
-    },
-    VersionTestCase {
-        function_name: "Positions",
-        required_version: server_versions::POSITIONS,
-    },
-];
-
-// =============================================================================
 // Dynamic Test Data Functions
 // =============================================================================
 
-#[cfg(feature = "sync")]
 /// Contract ID edge case test cases
 pub fn contract_id_test_cases() -> Vec<ContractIdTestCase> {
     vec![
         ContractIdTestCase {
             description: "standard contract ID",
             contract_id: ContractId(1001),
-            expected_pattern: "|1001|".to_string(),
         },
         ContractIdTestCase {
             description: "zero contract ID",
             contract_id: ContractId(0),
-            expected_pattern: "|0|".to_string(),
         },
         ContractIdTestCase {
             description: "max contract ID",
             contract_id: ContractId(i32::MAX),
-            expected_pattern: format!("|{}|", i32::MAX),
         },
         ContractIdTestCase {
             description: "negative contract ID",
             contract_id: ContractId(-1),
-            expected_pattern: "|-1|".to_string(),
         },
         ContractIdTestCase {
             description: "large positive ID",
             contract_id: ContractId(999999999),
-            expected_pattern: "|999999999|".to_string(),
         },
     ]
 }
 
-#[cfg(feature = "sync")]
 /// PnL parameter combination test cases
 pub fn pnl_parameter_test_cases() -> Vec<PnLTestCase> {
     vec![
         PnLTestCase {
             description: "PnL with TARGET2024 model",
             model_code: Some("TARGET2024".to_string()),
-            expected_pattern: "TARGET2024",
         },
         PnLTestCase {
             description: "PnL with MODEL1",
             model_code: Some("MODEL1".to_string()),
-            expected_pattern: "MODEL1",
         },
         PnLTestCase {
             description: "PnL with MODEL2",
             model_code: Some("MODEL2".to_string()),
-            expected_pattern: "MODEL2",
         },
         PnLTestCase {
             description: "PnL with no model code",
             model_code: None,
-            expected_pattern: "||",
         },
         PnLTestCase {
             description: "PnL with empty model code",
             model_code: Some("".to_string()),
-            expected_pattern: "||",
         },
     ]
 }
 
-#[cfg(feature = "sync")]
 /// Positions multi parameter combination test cases
 pub fn positions_multi_parameter_test_cases() -> Vec<PositionsMultiTestCase> {
     vec![
@@ -283,7 +266,6 @@ pub fn account_summary_tag_test_cases() -> Vec<AccountSummaryTagTestCase> {
     ]
 }
 
-#[cfg(feature = "sync")]
 /// Subscription lifecycle test cases
 pub fn subscription_lifecycle_test_cases() -> Vec<SubscriptionLifecycleTestCase> {
     vec![
@@ -293,8 +275,6 @@ pub fn subscription_lifecycle_test_cases() -> Vec<SubscriptionLifecycleTestCase>
                 account: "DU1234567".to_string(),
                 model_code: Some("TARGET2024".to_string()),
             },
-            expected_subscribe_pattern: "92|",
-            expected_cancel_pattern: "93|",
         },
         SubscriptionLifecycleTestCase {
             description: "PnL subscription without model code",
@@ -302,14 +282,10 @@ pub fn subscription_lifecycle_test_cases() -> Vec<SubscriptionLifecycleTestCase>
                 account: "DU1234567".to_string(),
                 model_code: None,
             },
-            expected_subscribe_pattern: "92|",
-            expected_cancel_pattern: "93|",
         },
         SubscriptionLifecycleTestCase {
             description: "Positions subscription",
             subscription_type: SubscriptionType::Positions,
-            expected_subscribe_pattern: "61|",
-            expected_cancel_pattern: "64|",
         },
         SubscriptionLifecycleTestCase {
             description: "Account Summary subscription",
@@ -317,8 +293,6 @@ pub fn subscription_lifecycle_test_cases() -> Vec<SubscriptionLifecycleTestCase>
                 group: "All".to_string(),
                 tags: vec!["AccountType".to_string()],
             },
-            expected_subscribe_pattern: "62|",
-            expected_cancel_pattern: "63|",
         },
         SubscriptionLifecycleTestCase {
             description: "Positions Multi subscription",
@@ -326,8 +300,6 @@ pub fn subscription_lifecycle_test_cases() -> Vec<SubscriptionLifecycleTestCase>
                 account: Some("DU1234567".to_string()),
                 model_code: Some("TARGET2024".to_string()),
             },
-            expected_subscribe_pattern: "74|",
-            expected_cancel_pattern: "75|",
         },
         SubscriptionLifecycleTestCase {
             description: "PnL Single subscription",
@@ -336,8 +308,6 @@ pub fn subscription_lifecycle_test_cases() -> Vec<SubscriptionLifecycleTestCase>
                 contract_id: 1001,
                 model_code: Some("TARGET2024".to_string()),
             },
-            expected_subscribe_pattern: "94|",
-            expected_cancel_pattern: "95|",
         },
     ]
 }

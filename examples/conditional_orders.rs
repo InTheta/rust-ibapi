@@ -34,15 +34,17 @@
 //! # Just compile to verify syntax (default features)
 //! cargo build --example conditional_orders
 //!
-//! # Or with sync support
-//! cargo build --features sync --example conditional_orders
+//! # Or sync-only
+//! cargo build --no-default-features --features sync --example conditional_orders
 //! ```
 
+use ibapi::contracts::SecurityType;
 use ibapi::orders::conditions::TriggerMethod;
 use ibapi::orders::{
     order_builder, Action, ExecutionCondition, MarginCondition, OrderCondition, PercentChangeCondition, PriceCondition, TimeCondition,
     VolumeCondition,
 };
+use time::macros::datetime;
 
 fn main() {
     println!("=== Conditional Orders Example ===\n");
@@ -71,7 +73,7 @@ fn main() {
     println!("2. TIME CONDITION");
     println!("   Scenario: Submit order after 2:30 PM ET");
 
-    let time_condition = TimeCondition::builder().greater_than("20251230 14:30:00 US/Eastern").build();
+    let time_condition = TimeCondition::builder().greater_than(datetime!(2025-12-30 14:30 -5)).build();
 
     let mut order = order_builder::limit_order(Action::Sell, 50.0, 155.0);
     order.conditions = vec![OrderCondition::Time(time_condition)];
@@ -90,7 +92,7 @@ fn main() {
 
     let mut order = order_builder::market_order(Action::Sell, 200.0);
     order.conditions = vec![OrderCondition::Margin(margin_condition)];
-    order.tif = ibapi::orders::TimeInForce::GoodTilCanceled; // Good-til-canceled
+    order.tif = ibapi::orders::TimeInForce::GoodTillCanceled;
 
     println!("   Order: Sell 200 shares at market");
     println!("   Condition: Margin cushion < 30%");
@@ -102,9 +104,9 @@ fn main() {
     println!("   Scenario: Buy protective puts after buying stock");
 
     let execution_condition = ExecutionCondition::builder(
-        "TSLA",  // Symbol
-        "STK",   // Stock security type
-        "SMART", // Exchange
+        "TSLA",              // Symbol
+        SecurityType::Stock, // Security type
+        "SMART",             // Exchange
     )
     .build();
 
@@ -170,7 +172,7 @@ fn main() {
         .build();
 
     let time_cond = TimeCondition::builder()
-        .greater_than("20251230 10:00:00 US/Eastern")
+        .greater_than(datetime!(2025-12-30 10:00 -5))
         .conjunction(true) // Last condition in AND chain
         .build();
 
@@ -205,7 +207,7 @@ fn main() {
         .build();
 
     let time_cond = TimeCondition::builder()
-        .greater_than("20251230 15:55:00 US/Eastern")
+        .greater_than(datetime!(2025-12-30 15:55 -5))
         .conjunction(false) // Last condition in OR chain
         .build();
 
@@ -216,7 +218,7 @@ fn main() {
         OrderCondition::Time(time_cond),
     ];
     order.conditions_cancel_order = false; // Activate (not cancel) when triggered
-    order.tif = ibapi::orders::TimeInForce::GoodTilCanceled;
+    order.tif = ibapi::orders::TimeInForce::GoodTillCanceled;
 
     println!("   Order: Sell 100 shares at market");
     println!("   Conditions (ANY can trigger):");
@@ -230,7 +232,7 @@ fn main() {
     println!("9. CANCEL ORDER ON CONDITION");
     println!("   Scenario: Cancel order if not filled by specific time");
 
-    let time_cond = TimeCondition::builder().greater_than("20251230 15:30:00 US/Eastern").build();
+    let time_cond = TimeCondition::builder().greater_than(datetime!(2025-12-30 15:30 -5)).build();
 
     let mut order = order_builder::limit_order(Action::Buy, 100.0, 149.0);
     order.conditions = vec![OrderCondition::Time(time_cond)];
@@ -276,7 +278,7 @@ fn main() {
     println!();
     println!("To actually place these orders:");
     println!("1. Connect to TWS/Gateway: Client::connect(...)");
-    println!("2. Get valid contract IDs: client.contract_details(...)");
+    println!("2. Get valid contract IDs: client.contract_details(...).fetch()");
     println!("3. Submit via the fluent path:");
     println!("     client.order(&contract).buy(100).market()");
     println!("           .condition(price(265598, \"SMART\").greater_than(150.0))");

@@ -4,110 +4,42 @@
 //! including request/response message formatting, field encoding/decoding,
 //! and message type definitions.
 
-use std::fmt::Display;
 use std::io::Write;
 use std::str::{self, FromStr};
 
 use byteorder::{BigEndian, WriteBytesExt};
 
-use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
+use crate::Error;
 
-use crate::{Error, ToField};
-
-pub mod parser_registry;
+mod notice;
 pub(crate) mod shared_channel_configuration;
 #[cfg(test)]
 mod tests;
+mod to_field;
 
-#[cfg(test)]
-mod from_str_tests {
-    use super::*;
-    use std::str::FromStr;
-
-    #[test]
-    fn test_outgoing_messages_from_str() {
-        // Test some common message types
-        assert_eq!(OutgoingMessages::from_str("1").unwrap(), OutgoingMessages::RequestMarketData);
-        assert_eq!(OutgoingMessages::from_str("17").unwrap(), OutgoingMessages::RequestManagedAccounts);
-        assert_eq!(OutgoingMessages::from_str("49").unwrap(), OutgoingMessages::RequestCurrentTime);
-        assert_eq!(OutgoingMessages::from_str("61").unwrap(), OutgoingMessages::RequestPositions);
-
-        // Test error cases
-        assert!(OutgoingMessages::from_str("999").is_err());
-        assert!(OutgoingMessages::from_str("abc").is_err());
-        assert!(OutgoingMessages::from_str("").is_err());
-    }
-
-    #[test]
-    fn test_outgoing_messages_roundtrip() {
-        // Test that we can convert to string and back
-        let msg = OutgoingMessages::RequestCurrentTime;
-        let as_string = msg.to_string();
-        let parsed = OutgoingMessages::from_str(&as_string).unwrap();
-        assert_eq!(parsed, OutgoingMessages::RequestCurrentTime);
-
-        // Test with another message type
-        let msg = OutgoingMessages::RequestManagedAccounts;
-        let as_string = msg.to_string();
-        let parsed = OutgoingMessages::from_str(&as_string).unwrap();
-        assert_eq!(parsed, OutgoingMessages::RequestManagedAccounts);
-    }
-
-    #[test]
-    fn test_incoming_messages_from_str() {
-        // Test some common message types
-        assert_eq!(IncomingMessages::from_str("4").unwrap(), IncomingMessages::Error);
-        assert_eq!(IncomingMessages::from_str("15").unwrap(), IncomingMessages::ManagedAccounts);
-        assert_eq!(IncomingMessages::from_str("49").unwrap(), IncomingMessages::CurrentTime);
-        assert_eq!(IncomingMessages::from_str("61").unwrap(), IncomingMessages::Position);
-
-        // Test NotValid for unknown values
-        assert_eq!(IncomingMessages::from_str("999").unwrap(), IncomingMessages::NotValid);
-        assert_eq!(IncomingMessages::from_str("0").unwrap(), IncomingMessages::NotValid);
-        assert_eq!(IncomingMessages::from_str("-1").unwrap(), IncomingMessages::NotValid);
-
-        // Test error cases for non-numeric strings
-        assert!(IncomingMessages::from_str("abc").is_err());
-        assert!(IncomingMessages::from_str("").is_err());
-        assert!(IncomingMessages::from_str("1.5").is_err());
-    }
-
-    #[test]
-    fn test_incoming_messages_roundtrip() {
-        // Test with CurrentTime message
-        let n = 49;
-        let msg = IncomingMessages::from(n);
-        let as_string = n.to_string();
-        let parsed = IncomingMessages::from_str(&as_string).unwrap();
-        assert_eq!(parsed, msg);
-
-        // Test with ManagedAccounts message
-        let n = 15;
-        let msg = IncomingMessages::from(n);
-        let as_string = n.to_string();
-        let parsed = IncomingMessages::from_str(&as_string).unwrap();
-        assert_eq!(parsed, msg);
-
-        // Test with NotValid (unknown value)
-        let n = 999;
-        let msg = IncomingMessages::from(n);
-        let as_string = n.to_string();
-        let parsed = IncomingMessages::from_str(&as_string).unwrap();
-        assert_eq!(parsed, msg);
-        assert_eq!(parsed, IncomingMessages::NotValid);
-    }
-}
+pub(crate) use notice::deserialize_non_empty;
+pub use notice::*;
+pub(crate) use to_field::ToField;
 
 /// Offset added to outbound protobuf message IDs. Inbound IDs > this value are protobuf.
 pub(crate) const PROTOBUF_MSG_ID: i32 = 200;
 
+/// Width of the big-endian message id that opens every frame body:
+/// `[4-byte BE msg_id][payload]`.
+pub(crate) const MESSAGE_ID_LEN: usize = 4;
+
 /// Messages emitted by TWS/Gateway over the market data socket.
-#[derive(Debug, PartialEq, Eq, Hash, Copy, Clone)]
+///
+/// `#[non_exhaustive]`: an id the client does not know already decodes as
+/// [`NotValid`](Self::NotValid), but supporting a new TWS message adds a
+/// variant, so the set grows across releases.
+#[derive(Debug, Default, PartialEq, Eq, Hash, Copy, Clone)]
+#[non_exhaustive]
 pub enum IncomingMessages {
     /// Gateway initiated shutdown.
     Shutdown = -2,
     /// Unknown or unsupported message id.
+    #[default]
     NotValid = -1,
     /// Tick price update.
     TickPrice = 1,
@@ -155,7 +87,8 @@ pub enum IncomingMessages {
     TickGeneric = 45,
     /// String-valued tick (exchange names, etc.).
     TickString = 46,
-    /// Exchange for Physical tick update.
+    /// Exchange for Physical tick update. TWS has no protobuf schema for it,
+    /// so no decoder claims this id; a frame is dropped with an info-level log.
     TickEFP = 47, //TICK EFP 47
     /// Current world clock time.
     CurrentTime = 49,
@@ -173,14 +106,15 @@ pub enum IncomingMessages {
     AccountDownloadEnd = 54,
     /// End marker for execution data.
     ExecutionDataEnd = 55,
-    /// Delta-neutral validation response.
+    /// Delta-neutral validation response. TWS has no protobuf schema for it,
+    /// so no decoder claims this id; a frame is dropped with an info-level log.
     DeltaNeutralValidation = 56,
     /// End of tick snapshot.
     TickSnapshotEnd = 57,
     /// Market data type acknowledgment.
     MarketDataType = 58,
     /// Commissions report payload.
-    CommissionsReport = 59,
+    CommissionsAndFeesReport = 59,
     /// Position update.
     Position = 61,
     /// End marker for position updates.
@@ -323,7 +257,7 @@ impl From<i32> for IncomingMessages {
             56 => IncomingMessages::DeltaNeutralValidation,
             57 => IncomingMessages::TickSnapshotEnd,
             58 => IncomingMessages::MarketDataType,
-            59 => IncomingMessages::CommissionsReport,
+            59 => IncomingMessages::CommissionsAndFeesReport,
             61 => IncomingMessages::Position,
             62 => IncomingMessages::PositionEnd,
             63 => IncomingMessages::AccountSummary,
@@ -386,7 +320,7 @@ impl FromStr for IncomingMessages {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.parse::<i32>() {
             Ok(n) => Ok(IncomingMessages::from(n)),
-            Err(_) => Err(Error::parse_field(s, "invalid incoming message type")),
+            Err(_) => Err(Error::invalid_value(s, "invalid incoming message type")),
         }
     }
 }
@@ -412,9 +346,9 @@ pub(crate) fn routes_by_request_id(kind: IncomingMessages) -> bool {
 /// The table remains because tests still construct text-framed
 /// [`ResponseMessage`] fixtures for many proto-only message types.
 /// `ExecutionData{,End}` are present because the order router falls back to
-/// the request_id channel after a missed order_id lookup; `OpenOrder` is
-/// `OrderOrShared` and reaches request_id-routing only when the channel
-/// happens to hold its id, which is harmless.
+/// the request_id channel after a missed order_id lookup. `OpenOrder` routes
+/// as an order message before request-id routing is considered, so its entry
+/// here never routes it.
 pub(crate) fn text_request_id_field(kind: IncomingMessages) -> Option<usize> {
     match kind {
         IncomingMessages::AccountSummary
@@ -425,6 +359,7 @@ pub(crate) fn text_request_id_field(kind: IncomingMessages) -> Option<usize> {
         | IncomingMessages::DisplayGroupList
         | IncomingMessages::DisplayGroupUpdated
         | IncomingMessages::ExecutionDataEnd
+        | IncomingMessages::MarketDataType
         | IncomingMessages::MarketDepth
         | IncomingMessages::MarketDepthL2
         | IncomingMessages::PositionMulti
@@ -439,6 +374,7 @@ pub(crate) fn text_request_id_field(kind: IncomingMessages) -> Option<usize> {
 
         IncomingMessages::ConfigResponse
         | IncomingMessages::UpdateConfigResponse
+        | IncomingMessages::BondContractData
         | IncomingMessages::ContractData
         | IncomingMessages::ExecutionData
         | IncomingMessages::HeadTimestamp
@@ -457,6 +393,8 @@ pub(crate) fn text_request_id_field(kind: IncomingMessages) -> Option<usize> {
         | IncomingMessages::PnL
         | IncomingMessages::PnLSingle
         | IncomingMessages::ReplaceFAEnd
+        | IncomingMessages::RerouteMktDataReq
+        | IncomingMessages::RerouteMktDepthReq
         | IncomingMessages::SecurityDefinitionOptionParameter
         | IncomingMessages::SecurityDefinitionOptionParameterEnd
         | IncomingMessages::SmartComponents
@@ -477,7 +415,7 @@ pub(crate) fn text_request_id_field(kind: IncomingMessages) -> Option<usize> {
 /// Outgoing message opcodes understood by TWS/Gateway.
 #[allow(dead_code)]
 #[derive(Debug, Copy, Clone, Eq, Hash, PartialEq)]
-pub enum OutgoingMessages {
+pub(crate) enum OutgoingMessages {
     /// Request streaming market data.
     RequestMarketData = 1,
     /// Cancel streaming market data.
@@ -662,98 +600,206 @@ impl std::fmt::Display for OutgoingMessages {
     }
 }
 
+impl TryFrom<i32> for OutgoingMessages {
+    type Error = Error;
+
+    fn try_from(id: i32) -> Result<Self, Self::Error> {
+        match id {
+            1 => Ok(OutgoingMessages::RequestMarketData),
+            2 => Ok(OutgoingMessages::CancelMarketData),
+            3 => Ok(OutgoingMessages::PlaceOrder),
+            4 => Ok(OutgoingMessages::CancelOrder),
+            5 => Ok(OutgoingMessages::RequestOpenOrders),
+            6 => Ok(OutgoingMessages::RequestAccountData),
+            7 => Ok(OutgoingMessages::RequestExecutions),
+            8 => Ok(OutgoingMessages::RequestIds),
+            9 => Ok(OutgoingMessages::RequestContractData),
+            10 => Ok(OutgoingMessages::RequestMarketDepth),
+            11 => Ok(OutgoingMessages::CancelMarketDepth),
+            12 => Ok(OutgoingMessages::RequestNewsBulletins),
+            13 => Ok(OutgoingMessages::CancelNewsBulletin),
+            14 => Ok(OutgoingMessages::ChangeServerLog),
+            15 => Ok(OutgoingMessages::RequestAutoOpenOrders),
+            16 => Ok(OutgoingMessages::RequestAllOpenOrders),
+            17 => Ok(OutgoingMessages::RequestManagedAccounts),
+            18 => Ok(OutgoingMessages::RequestFA),
+            19 => Ok(OutgoingMessages::ReplaceFA),
+            20 => Ok(OutgoingMessages::RequestHistoricalData),
+            21 => Ok(OutgoingMessages::ExerciseOptions),
+            22 => Ok(OutgoingMessages::RequestScannerSubscription),
+            23 => Ok(OutgoingMessages::CancelScannerSubscription),
+            24 => Ok(OutgoingMessages::RequestScannerParameters),
+            25 => Ok(OutgoingMessages::CancelHistoricalData),
+            49 => Ok(OutgoingMessages::RequestCurrentTime),
+            50 => Ok(OutgoingMessages::RequestRealTimeBars),
+            51 => Ok(OutgoingMessages::CancelRealTimeBars),
+            52 => Ok(OutgoingMessages::RequestFundamentalData),
+            53 => Ok(OutgoingMessages::CancelFundamentalData),
+            54 => Ok(OutgoingMessages::ReqCalcImpliedVolat),
+            55 => Ok(OutgoingMessages::ReqCalcOptionPrice),
+            56 => Ok(OutgoingMessages::CancelImpliedVolatility),
+            57 => Ok(OutgoingMessages::CancelOptionPrice),
+            58 => Ok(OutgoingMessages::RequestGlobalCancel),
+            59 => Ok(OutgoingMessages::RequestMarketDataType),
+            61 => Ok(OutgoingMessages::RequestPositions),
+            62 => Ok(OutgoingMessages::RequestAccountSummary),
+            63 => Ok(OutgoingMessages::CancelAccountSummary),
+            64 => Ok(OutgoingMessages::CancelPositions),
+            65 => Ok(OutgoingMessages::VerifyRequest),
+            66 => Ok(OutgoingMessages::VerifyMessage),
+            67 => Ok(OutgoingMessages::QueryDisplayGroups),
+            68 => Ok(OutgoingMessages::SubscribeToGroupEvents),
+            69 => Ok(OutgoingMessages::UpdateDisplayGroup),
+            70 => Ok(OutgoingMessages::UnsubscribeFromGroupEvents),
+            71 => Ok(OutgoingMessages::StartApi),
+            72 => Ok(OutgoingMessages::VerifyAndAuthRequest),
+            73 => Ok(OutgoingMessages::VerifyAndAuthMessage),
+            74 => Ok(OutgoingMessages::RequestPositionsMulti),
+            75 => Ok(OutgoingMessages::CancelPositionsMulti),
+            76 => Ok(OutgoingMessages::RequestAccountUpdatesMulti),
+            77 => Ok(OutgoingMessages::CancelAccountUpdatesMulti),
+            78 => Ok(OutgoingMessages::RequestSecurityDefinitionOptionalParameters),
+            79 => Ok(OutgoingMessages::RequestSoftDollarTiers),
+            80 => Ok(OutgoingMessages::RequestFamilyCodes),
+            81 => Ok(OutgoingMessages::RequestMatchingSymbols),
+            82 => Ok(OutgoingMessages::RequestMktDepthExchanges),
+            83 => Ok(OutgoingMessages::RequestSmartComponents),
+            84 => Ok(OutgoingMessages::RequestNewsArticle),
+            85 => Ok(OutgoingMessages::RequestNewsProviders),
+            86 => Ok(OutgoingMessages::RequestHistoricalNews),
+            87 => Ok(OutgoingMessages::RequestHeadTimestamp),
+            88 => Ok(OutgoingMessages::RequestHistogramData),
+            89 => Ok(OutgoingMessages::CancelHistogramData),
+            90 => Ok(OutgoingMessages::CancelHeadTimestamp),
+            91 => Ok(OutgoingMessages::RequestMarketRule),
+            92 => Ok(OutgoingMessages::RequestPnL),
+            93 => Ok(OutgoingMessages::CancelPnL),
+            94 => Ok(OutgoingMessages::RequestPnLSingle),
+            95 => Ok(OutgoingMessages::CancelPnLSingle),
+            96 => Ok(OutgoingMessages::RequestHistoricalTicks),
+            97 => Ok(OutgoingMessages::RequestTickByTickData),
+            98 => Ok(OutgoingMessages::CancelTickByTickData),
+            99 => Ok(OutgoingMessages::RequestCompletedOrders),
+            100 => Ok(OutgoingMessages::RequestWshMetaData),
+            101 => Ok(OutgoingMessages::CancelWshMetaData),
+            102 => Ok(OutgoingMessages::RequestWshEventData),
+            103 => Ok(OutgoingMessages::CancelWshEventData),
+            104 => Ok(OutgoingMessages::RequestUserInfo),
+            105 => Ok(OutgoingMessages::RequestCurrentTimeInMillis),
+            106 => Ok(OutgoingMessages::CancelContractData),
+            107 => Ok(OutgoingMessages::CancelHistoricalTicks),
+            108 => Ok(OutgoingMessages::ReqConfig),
+            109 => Ok(OutgoingMessages::UpdateConfig),
+            n => Err(Error::invalid_value(n.to_string(), "unknown outgoing message type")),
+        }
+    }
+}
+
 impl FromStr for OutgoingMessages {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.parse::<i32>() {
-            Ok(1) => Ok(OutgoingMessages::RequestMarketData),
-            Ok(2) => Ok(OutgoingMessages::CancelMarketData),
-            Ok(3) => Ok(OutgoingMessages::PlaceOrder),
-            Ok(4) => Ok(OutgoingMessages::CancelOrder),
-            Ok(5) => Ok(OutgoingMessages::RequestOpenOrders),
-            Ok(6) => Ok(OutgoingMessages::RequestAccountData),
-            Ok(7) => Ok(OutgoingMessages::RequestExecutions),
-            Ok(8) => Ok(OutgoingMessages::RequestIds),
-            Ok(9) => Ok(OutgoingMessages::RequestContractData),
-            Ok(10) => Ok(OutgoingMessages::RequestMarketDepth),
-            Ok(11) => Ok(OutgoingMessages::CancelMarketDepth),
-            Ok(12) => Ok(OutgoingMessages::RequestNewsBulletins),
-            Ok(13) => Ok(OutgoingMessages::CancelNewsBulletin),
-            Ok(14) => Ok(OutgoingMessages::ChangeServerLog),
-            Ok(15) => Ok(OutgoingMessages::RequestAutoOpenOrders),
-            Ok(16) => Ok(OutgoingMessages::RequestAllOpenOrders),
-            Ok(17) => Ok(OutgoingMessages::RequestManagedAccounts),
-            Ok(18) => Ok(OutgoingMessages::RequestFA),
-            Ok(19) => Ok(OutgoingMessages::ReplaceFA),
-            Ok(20) => Ok(OutgoingMessages::RequestHistoricalData),
-            Ok(21) => Ok(OutgoingMessages::ExerciseOptions),
-            Ok(22) => Ok(OutgoingMessages::RequestScannerSubscription),
-            Ok(23) => Ok(OutgoingMessages::CancelScannerSubscription),
-            Ok(24) => Ok(OutgoingMessages::RequestScannerParameters),
-            Ok(25) => Ok(OutgoingMessages::CancelHistoricalData),
-            Ok(49) => Ok(OutgoingMessages::RequestCurrentTime),
-            Ok(50) => Ok(OutgoingMessages::RequestRealTimeBars),
-            Ok(51) => Ok(OutgoingMessages::CancelRealTimeBars),
-            Ok(52) => Ok(OutgoingMessages::RequestFundamentalData),
-            Ok(53) => Ok(OutgoingMessages::CancelFundamentalData),
-            Ok(54) => Ok(OutgoingMessages::ReqCalcImpliedVolat),
-            Ok(55) => Ok(OutgoingMessages::ReqCalcOptionPrice),
-            Ok(56) => Ok(OutgoingMessages::CancelImpliedVolatility),
-            Ok(57) => Ok(OutgoingMessages::CancelOptionPrice),
-            Ok(58) => Ok(OutgoingMessages::RequestGlobalCancel),
-            Ok(59) => Ok(OutgoingMessages::RequestMarketDataType),
-            Ok(61) => Ok(OutgoingMessages::RequestPositions),
-            Ok(62) => Ok(OutgoingMessages::RequestAccountSummary),
-            Ok(63) => Ok(OutgoingMessages::CancelAccountSummary),
-            Ok(64) => Ok(OutgoingMessages::CancelPositions),
-            Ok(65) => Ok(OutgoingMessages::VerifyRequest),
-            Ok(66) => Ok(OutgoingMessages::VerifyMessage),
-            Ok(67) => Ok(OutgoingMessages::QueryDisplayGroups),
-            Ok(68) => Ok(OutgoingMessages::SubscribeToGroupEvents),
-            Ok(69) => Ok(OutgoingMessages::UpdateDisplayGroup),
-            Ok(70) => Ok(OutgoingMessages::UnsubscribeFromGroupEvents),
-            Ok(71) => Ok(OutgoingMessages::StartApi),
-            Ok(72) => Ok(OutgoingMessages::VerifyAndAuthRequest),
-            Ok(73) => Ok(OutgoingMessages::VerifyAndAuthMessage),
-            Ok(74) => Ok(OutgoingMessages::RequestPositionsMulti),
-            Ok(75) => Ok(OutgoingMessages::CancelPositionsMulti),
-            Ok(76) => Ok(OutgoingMessages::RequestAccountUpdatesMulti),
-            Ok(77) => Ok(OutgoingMessages::CancelAccountUpdatesMulti),
-            Ok(78) => Ok(OutgoingMessages::RequestSecurityDefinitionOptionalParameters),
-            Ok(79) => Ok(OutgoingMessages::RequestSoftDollarTiers),
-            Ok(80) => Ok(OutgoingMessages::RequestFamilyCodes),
-            Ok(81) => Ok(OutgoingMessages::RequestMatchingSymbols),
-            Ok(82) => Ok(OutgoingMessages::RequestMktDepthExchanges),
-            Ok(83) => Ok(OutgoingMessages::RequestSmartComponents),
-            Ok(84) => Ok(OutgoingMessages::RequestNewsArticle),
-            Ok(85) => Ok(OutgoingMessages::RequestNewsProviders),
-            Ok(86) => Ok(OutgoingMessages::RequestHistoricalNews),
-            Ok(87) => Ok(OutgoingMessages::RequestHeadTimestamp),
-            Ok(88) => Ok(OutgoingMessages::RequestHistogramData),
-            Ok(89) => Ok(OutgoingMessages::CancelHistogramData),
-            Ok(90) => Ok(OutgoingMessages::CancelHeadTimestamp),
-            Ok(91) => Ok(OutgoingMessages::RequestMarketRule),
-            Ok(92) => Ok(OutgoingMessages::RequestPnL),
-            Ok(93) => Ok(OutgoingMessages::CancelPnL),
-            Ok(94) => Ok(OutgoingMessages::RequestPnLSingle),
-            Ok(95) => Ok(OutgoingMessages::CancelPnLSingle),
-            Ok(96) => Ok(OutgoingMessages::RequestHistoricalTicks),
-            Ok(97) => Ok(OutgoingMessages::RequestTickByTickData),
-            Ok(98) => Ok(OutgoingMessages::CancelTickByTickData),
-            Ok(99) => Ok(OutgoingMessages::RequestCompletedOrders),
-            Ok(100) => Ok(OutgoingMessages::RequestWshMetaData),
-            Ok(101) => Ok(OutgoingMessages::CancelWshMetaData),
-            Ok(102) => Ok(OutgoingMessages::RequestWshEventData),
-            Ok(103) => Ok(OutgoingMessages::CancelWshEventData),
-            Ok(104) => Ok(OutgoingMessages::RequestUserInfo),
-            Ok(105) => Ok(OutgoingMessages::RequestCurrentTimeInMillis),
-            Ok(106) => Ok(OutgoingMessages::CancelContractData),
-            Ok(107) => Ok(OutgoingMessages::CancelHistoricalTicks),
-            Ok(108) => Ok(OutgoingMessages::ReqConfig),
-            Ok(109) => Ok(OutgoingMessages::UpdateConfig),
-            Ok(n) => Err(Error::parse_field(n.to_string(), "unknown outgoing message type")),
-            Err(_) => Err(Error::parse_field(s, "invalid outgoing message type")),
+        let id = s.parse::<i32>().map_err(|_| Error::invalid_value(s, "invalid outgoing message type"))?;
+        OutgoingMessages::try_from(id)
+    }
+}
+
+impl OutgoingMessages {
+    /// Whether this message stops something already running: a `Cancel*`,
+    /// the global order cancel, or leaving display-group events. The outbound
+    /// rate limiter sends these without waiting. Exhaustive so a new variant
+    /// forces a decision.
+    ///
+    /// Cancels that reuse a request id with a flag, such as
+    /// `RequestAccountData` with `subscribe = false`, are not recognized and
+    /// wait like requests: slower, never over the limit.
+    pub(crate) fn is_cancel(self) -> bool {
+        match self {
+            OutgoingMessages::CancelMarketData
+            | OutgoingMessages::CancelOrder
+            | OutgoingMessages::CancelMarketDepth
+            | OutgoingMessages::CancelNewsBulletin
+            | OutgoingMessages::CancelScannerSubscription
+            | OutgoingMessages::CancelHistoricalData
+            | OutgoingMessages::CancelRealTimeBars
+            | OutgoingMessages::CancelFundamentalData
+            | OutgoingMessages::CancelImpliedVolatility
+            | OutgoingMessages::CancelOptionPrice
+            | OutgoingMessages::CancelAccountSummary
+            | OutgoingMessages::CancelPositions
+            | OutgoingMessages::CancelPositionsMulti
+            | OutgoingMessages::CancelAccountUpdatesMulti
+            | OutgoingMessages::CancelHistogramData
+            | OutgoingMessages::CancelHeadTimestamp
+            | OutgoingMessages::CancelPnL
+            | OutgoingMessages::CancelPnLSingle
+            | OutgoingMessages::CancelTickByTickData
+            | OutgoingMessages::CancelWshMetaData
+            | OutgoingMessages::CancelWshEventData
+            | OutgoingMessages::CancelContractData
+            | OutgoingMessages::CancelHistoricalTicks
+            | OutgoingMessages::RequestGlobalCancel
+            | OutgoingMessages::UnsubscribeFromGroupEvents => true,
+            OutgoingMessages::RequestMarketData
+            | OutgoingMessages::PlaceOrder
+            | OutgoingMessages::RequestOpenOrders
+            | OutgoingMessages::RequestAccountData
+            | OutgoingMessages::RequestExecutions
+            | OutgoingMessages::RequestIds
+            | OutgoingMessages::RequestContractData
+            | OutgoingMessages::RequestMarketDepth
+            | OutgoingMessages::RequestNewsBulletins
+            | OutgoingMessages::ChangeServerLog
+            | OutgoingMessages::RequestAutoOpenOrders
+            | OutgoingMessages::RequestAllOpenOrders
+            | OutgoingMessages::RequestManagedAccounts
+            | OutgoingMessages::RequestFA
+            | OutgoingMessages::ReplaceFA
+            | OutgoingMessages::RequestHistoricalData
+            | OutgoingMessages::ExerciseOptions
+            | OutgoingMessages::RequestScannerSubscription
+            | OutgoingMessages::RequestScannerParameters
+            | OutgoingMessages::RequestCurrentTime
+            | OutgoingMessages::RequestRealTimeBars
+            | OutgoingMessages::RequestFundamentalData
+            | OutgoingMessages::ReqCalcImpliedVolat
+            | OutgoingMessages::ReqCalcOptionPrice
+            | OutgoingMessages::RequestMarketDataType
+            | OutgoingMessages::RequestPositions
+            | OutgoingMessages::RequestAccountSummary
+            | OutgoingMessages::VerifyRequest
+            | OutgoingMessages::VerifyMessage
+            | OutgoingMessages::QueryDisplayGroups
+            | OutgoingMessages::SubscribeToGroupEvents
+            | OutgoingMessages::UpdateDisplayGroup
+            | OutgoingMessages::StartApi
+            | OutgoingMessages::VerifyAndAuthRequest
+            | OutgoingMessages::VerifyAndAuthMessage
+            | OutgoingMessages::RequestPositionsMulti
+            | OutgoingMessages::RequestAccountUpdatesMulti
+            | OutgoingMessages::RequestSecurityDefinitionOptionalParameters
+            | OutgoingMessages::RequestSoftDollarTiers
+            | OutgoingMessages::RequestFamilyCodes
+            | OutgoingMessages::RequestMatchingSymbols
+            | OutgoingMessages::RequestMktDepthExchanges
+            | OutgoingMessages::RequestSmartComponents
+            | OutgoingMessages::RequestNewsArticle
+            | OutgoingMessages::RequestNewsProviders
+            | OutgoingMessages::RequestHistoricalNews
+            | OutgoingMessages::RequestHeadTimestamp
+            | OutgoingMessages::RequestHistogramData
+            | OutgoingMessages::RequestMarketRule
+            | OutgoingMessages::RequestPnL
+            | OutgoingMessages::RequestPnLSingle
+            | OutgoingMessages::RequestHistoricalTicks
+            | OutgoingMessages::RequestTickByTickData
+            | OutgoingMessages::RequestCompletedOrders
+            | OutgoingMessages::RequestWshMetaData
+            | OutgoingMessages::RequestWshEventData
+            | OutgoingMessages::RequestUserInfo
+            | OutgoingMessages::RequestCurrentTimeInMillis
+            | OutgoingMessages::ReqConfig
+            | OutgoingMessages::UpdateConfig => false,
         }
     }
 }
@@ -765,10 +811,31 @@ pub(crate) fn encode_length(message: &str) -> Vec<u8> {
 
 /// Encode a protobuf outbound message: 4-byte BE (msg_id + 200) + proto bytes.
 pub(crate) fn encode_protobuf_message(msg_id: i32, proto_bytes: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(4 + proto_bytes.len());
+    let mut buf = Vec::with_capacity(MESSAGE_ID_LEN + proto_bytes.len());
     buf.write_i32::<BigEndian>(msg_id + PROTOBUF_MSG_ID).unwrap();
     buf.extend_from_slice(proto_bytes);
     buf
+}
+
+/// Split a frame body into its 4-byte BE message id, as sent (protobuf ids
+/// still carry the [`PROTOBUF_MSG_ID`] offset), and the payload. `None` if the
+/// body is too short to hold an id.
+pub(crate) fn split_message_id(frame: &[u8]) -> Option<(i32, &[u8])> {
+    let (header, payload) = frame.split_first_chunk::<MESSAGE_ID_LEN>()?;
+    Some((i32::from_be_bytes(*header), payload))
+}
+
+/// The request kind of an outbound frame body, or `None` if the id is missing
+/// or unknown.
+pub(crate) fn outgoing_message_type(frame: &[u8]) -> Option<OutgoingMessages> {
+    let (id, _) = split_message_id(frame)?;
+    let id = if id > PROTOBUF_MSG_ID { id - PROTOBUF_MSG_ID } else { id };
+    OutgoingMessages::try_from(id).ok()
+}
+
+/// Whether an outbound frame body is a cancel (see [`OutgoingMessages::is_cancel`]).
+pub(crate) fn is_cancel_frame(frame: &[u8]) -> bool {
+    outgoing_message_type(frame).is_some_and(OutgoingMessages::is_cancel)
 }
 
 /// Encode a length-prefixed raw message (4-byte BE length + data).
@@ -838,6 +905,49 @@ struct ProtoIdEnvelope {
     pub id: Option<i32>,
 }
 
+/// Minimal envelope for `OrderStatus` reading only `client_id` (tag 9).
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+struct OrderStatusClientId {
+    #[prost(int32, optional, tag = "9")]
+    pub client_id: Option<i32>,
+}
+
+/// Minimal envelope for `OpenOrder` reading only `order.clientId` (tag 3 →
+/// tag 1), skipping the contract and order state.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+struct OpenOrderClientId {
+    #[prost(message, optional, tag = "3")]
+    pub order: Option<ClientIdAt1>,
+}
+
+/// An `Order` read for its `clientId` (tag 1) only.
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+struct ClientIdAt1 {
+    #[prost(int32, optional, tag = "1")]
+    pub client_id: Option<i32>,
+}
+
+/// Minimal envelope for `ExecutionDetails` reading only
+/// `execution.clientId` (tag 3 → tag 10).
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+struct ExecutionClientId {
+    #[prost(message, optional, tag = "3")]
+    pub execution: Option<ExecutionClientIdField>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+struct ExecutionClientIdField {
+    #[prost(int32, optional, tag = "10")]
+    pub client_id: Option<i32>,
+}
+
+/// Minimal envelope for `OrderBound` reading only `clientId` (tag 2).
+#[derive(Clone, Copy, PartialEq, Eq, ::prost::Message)]
+struct OrderBoundClientId {
+    #[prost(int32, optional, tag = "2")]
+    pub client_id: Option<i32>,
+}
+
 /// Minimal envelope for `ExecutionDetails` reading only the nested
 /// `execution.order_id` (tag 3 → tag 1) and `execution.exec_id` (tag 3 →
 /// tag 2). Skips the `contract` sub-message at tag 2, avoiding ~20 String
@@ -861,27 +971,68 @@ struct ExecutionMinimal {
 /// Crate-internal wire envelope; not part of the public API. All fields,
 /// constructors, and methods are crate-visible only. Framing is discriminated
 /// by `raw_bytes`: `Some(_)` = protobuf payload, `None` = NUL-delimited text
-/// payload pre-parsed into `fields` (carries WSH metadata/event-data, plus
-/// unhandled text-framed message types that fall through to the dispatcher
-/// catch-all).
+/// payload pre-parsed into `fields` (the handshake, plus unhandled
+/// text-framed message types that fall through to the dispatcher catch-all).
 #[derive(Clone, Default, Debug)]
 pub(crate) struct ResponseMessage {
     /// Cursor index for incremental decoding.
     pub i: usize,
-    /// Raw field buffer backing this message.
+    /// Raw field buffer backing this message. Empty for protobuf frames, whose
+    /// payload lives in `raw_bytes` and whose discriminant lives in `kind`.
     pub fields: Vec<String>,
     /// Raw protobuf payload bytes (everything after the 4-byte binary message ID).
     pub raw_bytes: Option<Vec<u8>>,
+    /// The message discriminant, resolved once at construction.
+    ///
+    /// Read 4–6 times per inbound message — routing, request-id extraction, the
+    /// subscription's `RESPONSE_MESSAGE_IDS` filter, the decoder's own match —
+    /// each of which used to re-run `i32::from_str` over `fields[0]`.
+    kind: IncomingMessages,
+    /// The numeric id `kind` was resolved from, retained because that mapping
+    /// is lossy: every unrecognized id collapses to
+    /// [`IncomingMessages::NotValid`]. See [`DroppedFrame::UnknownType`](crate::notices::DroppedFrame::UnknownType) for
+    /// what the id buys a reader that the kind alone cannot. `None` when the
+    /// message carried no id at all (a text payload with a missing or
+    /// unparsable `fields[0]`, or `Default`); no `i32` can stand in for that,
+    /// since 0 and negative ids both reach the text path off the wire.
+    message_id: Option<i32>,
 }
 
 impl ResponseMessage {
-    /// Build a protobuf response message from a binary message type and raw payload bytes.
-    pub fn from_protobuf(message_type: i32, raw_bytes: Vec<u8>) -> Self {
+    /// The one construction path, so `kind` and `message_id` cannot disagree:
+    /// `kind` is `IncomingMessages::from(id)`, or `NotValid` with no id. The
+    /// derived `Default` upholds it too: `None` and `NotValid`, the enum's
+    /// `#[default]`.
+    fn new(message_id: Option<i32>, fields: Vec<String>, raw_bytes: Option<Vec<u8>>) -> Self {
         Self {
             i: 0,
-            fields: vec![message_type.to_string()],
-            raw_bytes: Some(raw_bytes),
+            fields,
+            raw_bytes,
+            kind: message_id.map_or(IncomingMessages::NotValid, IncomingMessages::from),
+            message_id,
         }
+    }
+
+    /// Build a protobuf response message from a binary message type and raw payload bytes.
+    pub fn from_protobuf(message_type: i32, raw_bytes: Vec<u8>) -> Self {
+        Self::new(Some(message_type), Vec::new(), Some(raw_bytes))
+    }
+
+    /// The numeric message id this frame arrived with, before it was resolved
+    /// to an [`IncomingMessages`] kind. For protobuf frames this is the id with
+    /// the [`PROTOBUF_MSG_ID`] offset already removed — i.e. the value that was
+    /// looked up, not the raw 4 bytes off the wire.
+    ///
+    /// Always `Some` for protobuf frames; `None` only for a text payload
+    /// whose `fields[0]` is missing or unparsable.
+    ///
+    /// Guaranteed for every message, not just unroutable ones:
+    /// `m.message_id().map_or(NotValid, IncomingMessages::from) == m.message_type()`.
+    /// Callers that need the id back out of a message — the wire recorder,
+    /// diagnostics for an unrecognized frame — depend on that holding for known
+    /// kinds too.
+    pub(crate) fn message_id(&self) -> Option<i32> {
+        self.message_id
     }
 
     /// Raw protobuf payload bytes, if this is a protobuf message.
@@ -889,12 +1040,43 @@ impl ResponseMessage {
         self.raw_bytes.as_deref()
     }
 
-    /// Raw protobuf payload bytes for use by proto-only decoders. Text-framed
-    /// arrival returns `Error::UnexpectedResponse`, which the dispatcher
-    /// skip-classifies (per CLAUDE.md rule 20) rather than terminating the
-    /// subscription.
-    pub(crate) fn require_proto(&self) -> Result<&[u8], crate::Error> {
-        self.raw_bytes().ok_or_else(|| crate::Error::unexpected_response(self))
+    /// Raw protobuf payload bytes behind [`Self::proto`]. Text-framed
+    /// arrival returns `Error::UnexpectedWireFormat`, which fails the
+    /// subscription — the message was addressed to this decoder, so dropping it
+    /// would lose data. Nothing here is skipped: whether a message belongs to a
+    /// subscription is decided from `RESPONSE_MESSAGE_IDS` before decoding. See
+    /// docs/rules/wire/proto-only-decoding.md.
+    fn require_proto(&self) -> Result<&[u8], crate::Error> {
+        self.raw_bytes().ok_or_else(|| crate::Error::unexpected_wire_format(self))
+    }
+
+    /// The protobuf payload decoded as `M`, inferred from the decoder it is
+    /// handed to. Text-framed arrival fails as in [`Self::require_proto`].
+    pub(crate) fn proto<M: crate::proto::decoders::DecodeProto>(&self) -> Result<M, crate::Error> {
+        M::decode_proto(self.require_proto()?)
+    }
+
+    /// Narrow a frame to one expected message type, or fail with
+    /// `Error::UnexpectedResponse`.
+    ///
+    /// [`Self::require_proto`]'s sibling on the other axis: that one narrows the
+    /// framing, this one narrows the type. Both return a borrow so they chain in
+    /// the position the decoder wants.
+    ///
+    /// One-shot request paths should not call this directly — they compose both
+    /// narrows through `request_helpers::expect_proto`, which takes the expected
+    /// type alongside the payload decoder so a call site cannot supply one
+    /// without the other.
+    ///
+    /// There is deliberately no `IncomingMessages::Error` case. The dispatcher
+    /// classifies error frames before any decoder sees them, so one cannot
+    /// arrive here — see `docs/rules/wire/proto-only-decoding.md`.
+    pub(crate) fn expect_type(&self, expected: IncomingMessages) -> Result<&Self, Error> {
+        if self.message_type() == expected {
+            Ok(self)
+        } else {
+            Err(Error::UnexpectedResponse(format!("expected {expected:?}, got {self:?}")))
+        }
     }
 
     /// Returns `true` if the message informs about API shutdown.
@@ -905,12 +1087,7 @@ impl ResponseMessage {
 
     /// Return the discriminator identifying the message payload.
     pub fn message_type(&self) -> IncomingMessages {
-        if self.fields.is_empty() {
-            IncomingMessages::NotValid
-        } else {
-            let message_id = i32::from_str(&self.fields[0]).unwrap_or(-1);
-            IncomingMessages::from(message_id)
-        }
+        self.kind
     }
 
     /// Try to extract the request id from the message.
@@ -956,10 +1133,31 @@ impl ResponseMessage {
         }
     }
 
+    /// Try to extract the id of the client that placed the order a frame
+    /// reports: `OrderStatus` (tag 9), `OpenOrder` (`order.clientId`),
+    /// `ExecutionData` (`execution.clientId`) and `OrderBound` (tag 2).
+    /// `None` for any other message type.
+    pub fn client_id(&self) -> Option<i32> {
+        let raw = self.raw_bytes()?;
+        match self.message_type() {
+            IncomingMessages::OrderStatus => prost::Message::decode(raw).ok().and_then(|p: OrderStatusClientId| p.client_id),
+            IncomingMessages::OpenOrder => prost::Message::decode(raw)
+                .ok()
+                .and_then(|p: OpenOrderClientId| p.order)
+                .and_then(|order| order.client_id),
+            IncomingMessages::ExecutionData => prost::Message::decode(raw)
+                .ok()
+                .and_then(|p: ExecutionClientId| p.execution)
+                .and_then(|execution| execution.client_id),
+            IncomingMessages::OrderBound => prost::Message::decode(raw).ok().and_then(|p: OrderBoundClientId| p.client_id),
+            _ => None,
+        }
+    }
+
     /// Try to extract the execution id from the message.
     ///
     /// `ExecutionData` nests `exec_id` under `execution.exec_id`;
-    /// `CommissionsReport` carries it at the top level. Both arrive
+    /// `CommissionsAndFeesReport` carries it at the top level. Both arrive
     /// proto-framed.
     pub fn execution_id(&self) -> Option<String> {
         let raw = self.raw_bytes()?;
@@ -968,7 +1166,7 @@ impl ResponseMessage {
                 let p: ExecutionDetailsMinimal = prost::Message::decode(raw).ok()?;
                 p.execution.and_then(|e| e.exec_id)
             }
-            IncomingMessages::CommissionsReport => {
+            IncomingMessages::CommissionsAndFeesReport => {
                 let p: crate::proto::CommissionAndFeesReport = prost::Message::decode(raw).ok()?;
                 p.exec_id
             }
@@ -977,17 +1175,20 @@ impl ResponseMessage {
     }
 
     /// Peek an integer field without advancing the cursor. Called from
-    /// [`Self::request_id`]'s text-fallback path (tests only at floor 213)
-    /// and the handshake parser (pre-proto framing).
+    /// [`Self::request_id`]'s text-fallback path (tests only at floor 213).
     ///
-    /// Refuses proto-framed messages defensively (per CLAUDE.md rule 17):
+    /// Refuses proto-framed messages defensively (per docs/rules/wire/proto-aware-accessors.md):
     /// if `raw_bytes()` is `Some`, the caller picked the wrong accessor —
     /// they should be decoding the proto envelope, not reading a text-field
     /// index. Production callers (`request_id`, handshake) already gate on
     /// `raw_bytes().is_none()` so this guard is unreachable from them.
+    ///
+    /// This is [`Self::require_proto`]'s mirror image, and returns the same
+    /// `Error::UnexpectedWireFormat` — a framing mismatch is never the
+    /// skippable `UnexpectedResponse`, in either direction.
     pub fn peek_int(&self, i: usize) -> Result<i32, Error> {
         if self.raw_bytes().is_some() {
-            return Err(Error::unexpected_response(self));
+            return Err(Error::unexpected_wire_format(self));
         }
         if i >= self.fields.len() {
             return Err(Error::eof_at(i, "int"));
@@ -996,7 +1197,7 @@ impl ResponseMessage {
         let field = &self.fields[i];
         match field.parse() {
             Ok(val) => Ok(val),
-            Err(err) => Err(Error::Parse(i, field.into(), err.to_string())),
+            Err(err) => Err(Error::invalid_text_field(i, field.as_str(), err)),
         }
     }
 
@@ -1011,7 +1212,7 @@ impl ResponseMessage {
 
         match field.parse() {
             Ok(val) => Ok(val),
-            Err(err) => Err(Error::Parse(self.i, field.into(), err.to_string())),
+            Err(err) => Err(Error::invalid_text_field(self.i, field.as_str(), err)),
         }
     }
 
@@ -1044,27 +1245,27 @@ impl ResponseMessage {
 
         match field.parse() {
             Ok(val) => Ok(val),
-            Err(err) => Err(Error::Parse(self.i, field.into(), err.to_string())),
+            Err(err) => Err(Error::invalid_text_field(self.i, field.as_str(), err)),
         }
     }
 
     /// Build a response message from a NUL-delimited payload.
     pub fn from(fields: &str) -> ResponseMessage {
-        ResponseMessage {
-            i: 0,
-            fields: fields.split_terminator('\x00').map(|x| x.to_string()).collect(),
-            raw_bytes: None,
-        }
+        ResponseMessage::from_text_fields(fields.split_terminator('\x00').map(|x| x.to_string()).collect())
+    }
+
+    /// Text frames keep the discriminant as `fields[0]` — the handshake reader
+    /// walks the field cursor from index 0 — so `kind` is derived from it here
+    /// rather than replacing it.
+    pub(crate) fn from_text_fields(fields: Vec<String>) -> ResponseMessage {
+        let message_id = fields.first().and_then(|id| i32::from_str(id).ok());
+        Self::new(message_id, fields, None)
     }
 
     #[cfg(test)]
     /// Build a response message from a pipe-delimited payload (test helper).
     pub fn from_simple(fields: &str) -> ResponseMessage {
-        ResponseMessage {
-            i: 0,
-            fields: fields.split_terminator('|').map(|x| x.to_string()).collect(),
-            raw_bytes: None,
-        }
+        ResponseMessage::from_text_fields(fields.split_terminator('|').map(|x| x.to_string()).collect())
     }
 
     /// Encode the message back into a NUL-delimited string.
@@ -1080,431 +1281,5 @@ impl ResponseMessage {
         let mut data = self.fields.join("|");
         data.push('|');
         data
-    }
-}
-
-/// An error message from the TWS API.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Notice {
-    /// Error code reported by TWS.
-    pub code: i32,
-    /// Human-readable error message text.
-    pub message: String,
-    /// Timestamp when the error occurred.
-    /// Only present for server versions >= ERROR_TIME (194).
-    pub error_time: Option<OffsetDateTime>,
-    /// Advanced order-reject JSON payload, present on hard order-rejection
-    /// notices for server versions >= ADVANCED_ORDER_REJECT. Empty otherwise.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub advanced_order_reject_json: String,
-}
-
-/// Error code indicating an order was cancelled (confirmation, not an error).
-pub const ORDER_CANCELLED_CODE: i32 = 202;
-
-/// Range of error codes that are considered warnings (2100-2169).
-pub const WARNING_CODE_RANGE: std::ops::RangeInclusive<i32> = 2100..=2169;
-
-/// Connectivity between IB and TWS has been lost.
-pub(crate) const CONNECTIVITY_LOST_CODE: i32 = 1100;
-/// Connectivity restored, but market data was lost; resubscription is required.
-pub(crate) const CONNECTIVITY_RESTORED_DATA_LOST_CODE: i32 = 1101;
-/// Connectivity restored with market data maintained (nothing lost).
-pub(crate) const CONNECTIVITY_RESTORED_DATA_MAINTAINED_CODE: i32 = 1102;
-/// Socket port was reset during an active connection; the connection is dropped.
-pub(crate) const SOCKET_PORT_RESET_CODE: i32 = 1300;
-
-/// System message codes indicating connectivity status.
-/// - 1100: Connectivity lost
-/// - 1101: Connectivity restored, market data lost (resubscribe needed)
-/// - 1102: Connectivity restored, market data maintained
-/// - 1300: Socket port reset during active connection
-pub const SYSTEM_MESSAGE_CODES: [i32; 4] = [
-    CONNECTIVITY_LOST_CODE,
-    CONNECTIVITY_RESTORED_DATA_LOST_CODE,
-    CONNECTIVITY_RESTORED_DATA_MAINTAINED_CODE,
-    SOCKET_PORT_RESET_CODE,
-];
-
-/// Data-advisory codes that TWS sends on a request which then proceeds
-/// normally. The request is *not* rejected — the advisory announces a
-/// fallback/partial result and other requested data follows, so these are
-/// informational notices, not errors. Classifying them as errors would
-/// terminate the subscription before its remaining data arrives.
-/// - 10089: Requested market data requires additional subscription for API; delayed market data is available.
-/// - 10090: Part of requested market data is not subscribed; subscription-independent ticks remain active.
-/// - 10091: Part of requested market data requires an additional API subscription; other default ticks remain active.
-/// - 10167: Requested market data is not subscribed. Displaying delayed market data.
-pub const DATA_ADVISORY_CODES: [i32; 4] = [10089, 10090, 10091, 10167];
-
-/// Data-farm codes reporting a healthy connection ("…connection is OK").
-/// Subset of [`WARNING_CODE_RANGE`]; classified [`ConnectivityStatus::Ok`].
-pub(crate) const FARM_OK_CODES: [i32; 3] = [2104, 2106, 2158];
-
-/// Data-farm codes reporting a broken connection ("…connection is broken").
-/// Subset of [`WARNING_CODE_RANGE`]; classified [`ConnectivityStatus::Broken`].
-pub(crate) const FARM_BROKEN_CODES: [i32; 3] = [2103, 2105, 2157];
-
-/// Data-farm codes reporting a dormant-but-available connection
-/// ("…inactive but should be available upon demand").
-/// Subset of [`WARNING_CODE_RANGE`]; classified [`ConnectivityStatus::Inactive`].
-pub(crate) const FARM_INACTIVE_CODES: [i32; 2] = [2107, 2108];
-
-/// Data-farm codes reporting a connection in progress ("…farm is connecting").
-/// Subset of [`WARNING_CODE_RANGE`]; classified [`ConnectivityStatus::Connecting`].
-pub(crate) const FARM_CONNECTING_CODES: [i32; 1] = [2119];
-
-/// Range of error codes that represent order rejections from TWS (200-399).
-///
-/// Includes parameter validation, contract-not-found, margin and risk-check
-/// rejections. Note: [`ORDER_CANCELLED_CODE`] (202) is numerically inside this
-/// range but is a *confirmation*, not a rejection; see [`Notice::category`]
-/// for partition semantics.
-pub const ORDER_REJECTION_CODE_RANGE: std::ops::RangeInclusive<i32> = 200..=399;
-
-/// Synthesized notice code emitted when a handshake-time frame's
-/// [`IncomingMessages`] kind has no typed `StartupMessage` variant. Negative
-/// (TWS uses 0+); the only other sentinel in this range is `-2` for the
-/// gateway-initiated shutdown signal. See [`Notice::is_handshake_synthetic`].
-pub const HANDSHAKE_UNKNOWN_FRAME_CODE: i32 = -3;
-
-/// Synthesized notice code emitted when a typed handshake decoder fails for
-/// a known [`IncomingMessages`] kind (`OpenOrder`, `OrderStatus`,
-/// `AccountValue`/`PortfolioValue`/`AccountUpdateTime`/`AccountDownloadEnd`,
-/// `ExecutionData`, `CommissionsReport`, `CompletedOrder`). Distinct from
-/// [`HANDSHAKE_UNKNOWN_FRAME_CODE`] so consumers can separate TWS schema
-/// drift from rust-ibapi decoder bugs. See
-/// [`Notice::is_handshake_synthetic`].
-pub const HANDSHAKE_DECODE_FAILURE_CODE: i32 = -4;
-
-/// Typed classification of a [`Notice`] by TWS error-code range.
-///
-/// Returned by [`Notice::category`]. Forms a disjoint partition over all
-/// possible codes; when ranges overlap on the wire (e.g. code 202 is both a
-/// cancellation and inside the order-rejection range 200-399), the classifier
-/// resolves overlap by **precedence**:
-///
-/// 1. [`Cancellation`](Self::Cancellation) — exact code 202.
-/// 2. [`Warning`](Self::Warning) — 2100..=2169.
-/// 3. [`SystemMessage`](Self::SystemMessage) — 1100, 1101, 1102, 1300.
-/// 4. [`OrderRejection`](Self::OrderRejection) — 200..=399, excluding 202 by precedence.
-/// 5. [`DataAdvisory`](Self::DataAdvisory) — [`DATA_ADVISORY_CODES`] (10089–10091, 10167).
-/// 6. [`Error`](Self::Error) — everything else.
-///
-/// Marked `#[non_exhaustive]` so IBKR can introduce new code ranges without a
-/// breaking release.
-///
-/// # Examples
-///
-/// ```no_run
-/// use ibapi::{Notice, NoticeCategory};
-/// # let notice: Notice = unimplemented!();
-/// match notice.category() {
-///     NoticeCategory::OrderRejection => eprintln!("rejected: {}", notice),
-///     NoticeCategory::Warning        => eprintln!("warn: {}",     notice),
-///     NoticeCategory::Error          => eprintln!("error: {}",    notice),
-///     _ => {}
-/// }
-/// ```
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NoticeCategory {
-    /// Order cancellation confirmation (exact code 202).
-    Cancellation,
-    /// Informational warning (codes 2100..=2169).
-    Warning,
-    /// Connectivity / system status (codes 1100, 1101, 1102, 1300).
-    SystemMessage,
-    /// Order rejection (codes 200..=399).
-    OrderRejection,
-    /// Data advisory ([`DATA_ADVISORY_CODES`]): the request proceeded with a
-    /// fallback (delayed market data) rather than failing. Informational.
-    DataAdvisory,
-    /// Any other error code.
-    Error,
-}
-
-/// Connectivity sub-state of a data-farm notice within [`WARNING_CODE_RANGE`].
-///
-/// Returned by [`Notice::connectivity_status`] (and [`ConnectivityStatus::from_code`]
-/// for a raw code) for the data-farm status codes; `None` for every other notice.
-/// Lets reconnect/health logic tell "farm came back online" from "farm went
-/// inactive" without re-parsing codes. Additive to [`NoticeCategory`], which still
-/// classifies all of 2100..=2169 as [`NoticeCategory::Warning`].
-///
-/// The code→state vocabulary follows IB's published Message Codes table:
-///
-/// | State | Codes | Wire meaning |
-/// |---|---|---|
-/// | [`Ok`](Self::Ok) | 2104, 2106, 2158 | …data farm connection is OK |
-/// | [`Broken`](Self::Broken) | 2103, 2105, 2157 | …data farm connection is broken |
-/// | [`Inactive`](Self::Inactive) | 2107, 2108 | …connection is inactive but should be available upon demand |
-/// | [`Connecting`](Self::Connecting) | 2119 | …data farm is connecting |
-///
-/// The variant set is closed: an unrecognized code classifies as `None`
-/// (via [`ConnectivityStatus::from_code`]), not a new variant — so callers can
-/// match exhaustively and handle unknowns through the `Option`.
-///
-/// # Examples
-///
-/// ```no_run
-/// use ibapi::{Notice, ConnectivityStatus};
-/// # let notice: Notice = unimplemented!();
-/// match notice.connectivity_status() {
-///     Some(ConnectivityStatus::Ok)         => {/* farm healthy */}
-///     Some(ConnectivityStatus::Broken)     => {/* link down */}
-///     Some(ConnectivityStatus::Inactive)   => {/* dormant, available on demand */}
-///     Some(ConnectivityStatus::Connecting) => {/* reconnecting */}
-///     None => {/* not a data-farm notice */}
-/// }
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectivityStatus {
-    /// Data-farm connection is OK.
-    Ok,
-    /// Data-farm connection is broken.
-    Broken,
-    /// Connection inactive but available upon demand.
-    Inactive,
-    /// Connection is in the process of connecting.
-    Connecting,
-}
-
-impl ConnectivityStatus {
-    /// Classify a raw TWS error code into a data-farm connectivity sub-state.
-    ///
-    /// Returns `Some(..)` for the data-farm status codes inside
-    /// [`WARNING_CODE_RANGE`]; `None` for every other code. Use this when you
-    /// hold a raw code; use [`Notice::connectivity_status`] when you hold a
-    /// [`Notice`].
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use ibapi::ConnectivityStatus;
-    /// assert_eq!(ConnectivityStatus::from_code(2104), Some(ConnectivityStatus::Ok));
-    /// assert_eq!(ConnectivityStatus::from_code(2105), Some(ConnectivityStatus::Broken));
-    /// assert_eq!(ConnectivityStatus::from_code(500), None);
-    /// ```
-    pub fn from_code(code: i32) -> Option<ConnectivityStatus> {
-        if FARM_OK_CODES.contains(&code) {
-            Some(ConnectivityStatus::Ok)
-        } else if FARM_BROKEN_CODES.contains(&code) {
-            Some(ConnectivityStatus::Broken)
-        } else if FARM_INACTIVE_CODES.contains(&code) {
-            Some(ConnectivityStatus::Inactive)
-        } else if FARM_CONNECTING_CODES.contains(&code) {
-            Some(ConnectivityStatus::Connecting)
-        } else {
-            None
-        }
-    }
-}
-
-impl From<&ResponseMessage> for Notice {
-    /// Build a Notice from a protobuf Error frame; at floor 213 every Error
-    /// payload arrives proto-encoded. Returns `Notice::from(DecodedError::default())`
-    /// (empty / code 0) if the proto bytes are absent or undecodable.
-    fn from(message: &ResponseMessage) -> Notice {
-        let payload = message
-            .raw_bytes()
-            .and_then(crate::transport::routing::decode_error_envelope)
-            .unwrap_or_default();
-        Notice::from(payload)
-    }
-}
-
-impl From<&mut ResponseMessage> for Notice {
-    /// Convenience for decoder call sites that hold `&mut ResponseMessage`.
-    /// Trait dispatch doesn't auto-coerce `&mut T → &T`, so this shim avoids
-    /// `Notice::from(&*message)` boilerplate.
-    fn from(message: &mut ResponseMessage) -> Notice {
-        Notice::from(&*message)
-    }
-}
-
-impl Notice {
-    /// Build a client-synthesized notice with no wire timestamp and no
-    /// advanced-order-reject JSON. Used by handshake-time observability
-    /// shims (see [`HANDSHAKE_UNKNOWN_FRAME_CODE`] /
-    /// [`HANDSHAKE_DECODE_FAILURE_CODE`]).
-    pub(crate) fn synthesized(code: i32, message: String) -> Notice {
-        Notice {
-            code,
-            message,
-            error_time: None,
-            advanced_order_reject_json: String::new(),
-        }
-    }
-
-    /// Returns `true` if this notice indicates an order was cancelled (code 202).
-    ///
-    /// Code 202 is sent by TWS to confirm an order cancellation. This is an
-    /// informational message, not an error.
-    pub fn is_cancellation(&self) -> bool {
-        self.code == ORDER_CANCELLED_CODE
-    }
-
-    /// Returns `true` if this is a warning message (codes 2100-2169).
-    pub fn is_warning(&self) -> bool {
-        WARNING_CODE_RANGE.contains(&self.code)
-    }
-
-    /// Returns `true` if this is a system/connectivity message (codes 1100-1102, 1300).
-    ///
-    /// System messages indicate connectivity status changes:
-    /// - 1100: Connectivity between IB and TWS lost
-    /// - 1101: Connectivity restored, market data lost (resubscribe needed)
-    /// - 1102: Connectivity restored, market data maintained
-    /// - 1300: Socket port reset during active connection
-    pub fn is_system_message(&self) -> bool {
-        SYSTEM_MESSAGE_CODES.contains(&self.code)
-    }
-
-    /// Returns `true` if this is a data advisory ([`DATA_ADVISORY_CODES`]).
-    ///
-    /// Data advisories (codes 10089–10091, 10167) announce that a request
-    /// proceeded with delayed or partial market data rather than failing.
-    /// Other requested data still follows, so the subscription stays open and
-    /// the notice is informational, not an error.
-    pub fn is_data_advisory(&self) -> bool {
-        DATA_ADVISORY_CODES.contains(&self.code)
-    }
-
-    /// Returns `true` if this is an informational notice (not an error).
-    ///
-    /// Informational notices include cancellation confirmations, warnings,
-    /// system/connectivity messages, and data advisories.
-    pub fn is_informational(&self) -> bool {
-        self.is_cancellation() || self.is_warning() || self.is_system_message() || self.is_data_advisory()
-    }
-
-    /// Returns `true` if this is an error requiring attention.
-    ///
-    /// Returns `false` for informational messages like cancellation confirmations,
-    /// warnings, and system messages.
-    pub fn is_error(&self) -> bool {
-        !self.is_informational()
-    }
-
-    /// Returns `true` if this notice falls in the order-rejection range (200-399).
-    ///
-    /// Code 202 (cancellation confirmation) is numerically inside this range; this
-    /// predicate returns `true` for it. For a disjoint partition that routes 202
-    /// to [`NoticeCategory::Cancellation`] instead, use [`Notice::category`].
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use ibapi::Notice;
-    /// # let notice: Notice = unimplemented!();
-    /// if notice.is_order_rejection() {
-    ///     eprintln!("rejection: {}", notice);
-    /// }
-    /// ```
-    pub fn is_order_rejection(&self) -> bool {
-        ORDER_REJECTION_CODE_RANGE.contains(&self.code)
-    }
-
-    /// Returns `true` if this notice was synthesized client-side during the
-    /// connection handshake — i.e. carries either
-    /// [`HANDSHAKE_UNKNOWN_FRAME_CODE`] (an `IncomingMessages` kind with no
-    /// typed `StartupMessage` variant) or [`HANDSHAKE_DECODE_FAILURE_CODE`]
-    /// (a typed decoder failed on a known kind).
-    ///
-    /// Subscribers to [`Client::notice_stream`](crate::Client::notice_stream)
-    /// can use this to log + investigate without conflating with TWS-emitted
-    /// notices.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use ibapi::Notice;
-    /// # let notice: Notice = unimplemented!();
-    /// if notice.is_handshake_synthetic() {
-    ///     eprintln!("handshake observability: code={} {}", notice.code, notice);
-    /// }
-    /// ```
-    pub fn is_handshake_synthetic(&self) -> bool {
-        self.code == HANDSHAKE_UNKNOWN_FRAME_CODE || self.code == HANDSHAKE_DECODE_FAILURE_CODE
-    }
-
-    /// Classify this notice into a disjoint [`NoticeCategory`].
-    ///
-    /// See [`NoticeCategory`] for the precedence chain.
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use ibapi::{Notice, NoticeCategory};
-    /// # let notice: Notice = unimplemented!();
-    /// let level = match notice.category() {
-    ///     NoticeCategory::Cancellation
-    ///     | NoticeCategory::Warning
-    ///     | NoticeCategory::SystemMessage => "info",
-    ///     NoticeCategory::OrderRejection | NoticeCategory::Error => "error",
-    ///     _ => "unknown",
-    /// };
-    /// # let _ = level;
-    /// ```
-    pub fn category(&self) -> NoticeCategory {
-        if self.is_cancellation() {
-            NoticeCategory::Cancellation
-        } else if self.is_warning() {
-            NoticeCategory::Warning
-        } else if self.is_system_message() {
-            NoticeCategory::SystemMessage
-        } else if self.is_order_rejection() {
-            NoticeCategory::OrderRejection
-        } else if self.is_data_advisory() {
-            NoticeCategory::DataAdvisory
-        } else {
-            NoticeCategory::Error
-        }
-    }
-
-    /// Classify the data-farm connectivity sub-state of this notice.
-    ///
-    /// Returns `Some(..)` for the data-farm status codes inside
-    /// [`WARNING_CODE_RANGE`]; `None` for every other notice. Additive to
-    /// [`Notice::category`], which still classifies all of 2100..=2169 as
-    /// [`NoticeCategory::Warning`]. Thin wrapper over
-    /// [`ConnectivityStatus::from_code`].
-    ///
-    /// # Examples
-    ///
-    /// ```no_run
-    /// use ibapi::{Notice, ConnectivityStatus};
-    /// # let notice: Notice = unimplemented!();
-    /// if notice.connectivity_status() == Some(ConnectivityStatus::Broken) {
-    ///     eprintln!("data farm down: {notice}");
-    /// }
-    /// ```
-    pub fn connectivity_status(&self) -> Option<ConnectivityStatus> {
-        ConnectivityStatus::from_code(self.code)
-    }
-}
-
-impl Display for Notice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {}", self.code, self.message)
-    }
-}
-
-impl From<crate::transport::routing::DecodedError> for Notice {
-    /// Build a Notice from a dispatcher-decoded error payload, moving the
-    /// `error_message` and `advanced_order_reject_json` strings and converting
-    /// `error_time` (millis-since-epoch) to `OffsetDateTime`.
-    fn from(payload: crate::transport::routing::DecodedError) -> Notice {
-        let error_time = payload
-            .error_time
-            .and_then(|millis| OffsetDateTime::from_unix_timestamp_nanos(millis as i128 * 1_000_000).ok());
-        Notice {
-            code: payload.error_code,
-            message: payload.error_message,
-            error_time,
-            advanced_order_reject_json: payload.advanced_order_reject_json,
-        }
     }
 }

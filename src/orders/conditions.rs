@@ -3,61 +3,47 @@
 //! This module provides fluent builder APIs for constructing order conditions
 //! with type safety and validation.
 
+use crate::builder::Missing;
+use crate::contracts::{ContractId, SecurityType};
+use crate::ToField;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Price evaluation method for price conditions.
 ///
 /// Determines which price feed to use when evaluating price conditions.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The codes are IB's, listed at
+/// <https://www.interactivebrokers.com/docs/tws-api/doc/orders/trigger-methods>.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TriggerMethod {
-    /// Default method (last for most securities, double bid/ask for OTC and options)
+    /// Default method (last for most securities, double bid/ask for OTC and options). Wire code `0`.
     #[default]
+    Default,
+    /// Two consecutive bid or ask prices. Wire code `1`.
+    DoubleBidAsk,
+    /// Last traded price. Wire code `2`.
+    Last,
+    /// Two consecutive last prices. Wire code `3`.
+    DoubleLast,
+    /// Current bid or ask price. Wire code `4`.
+    BidAsk,
+    /// Last price or bid/ask if no last price available. Wire code `7`.
+    LastOrBidAsk,
+    /// Mid-point between bid and ask. Wire code `8`.
+    Midpoint,
+    /// A catch-all in case TWS adds a new trigger method.
+    Unknown(i32),
+}
+
+impl_wire_code!(TriggerMethod {
     Default = 0,
-    /// Two consecutive bid or ask prices
     DoubleBidAsk = 1,
-    /// Last traded price
     Last = 2,
-    /// Two consecutive last prices
     DoubleLast = 3,
-    /// Current bid or ask price
     BidAsk = 4,
-    /// Last price or bid/ask if no last price available
     LastOrBidAsk = 7,
-    /// Mid-point between bid and ask
     Midpoint = 8,
-}
-
-impl From<TriggerMethod> for i32 {
-    fn from(method: TriggerMethod) -> i32 {
-        method as i32
-    }
-}
-
-impl From<i32> for TriggerMethod {
-    fn from(value: i32) -> Self {
-        match value {
-            0 => TriggerMethod::Default,
-            1 => TriggerMethod::DoubleBidAsk,
-            2 => TriggerMethod::Last,
-            3 => TriggerMethod::DoubleLast,
-            4 => TriggerMethod::BidAsk,
-            7 => TriggerMethod::LastOrBidAsk,
-            8 => TriggerMethod::Midpoint,
-            _ => TriggerMethod::Default,
-        }
-    }
-}
-
-impl crate::ToField for TriggerMethod {
-    fn to_field(&self) -> String {
-        i32::from(*self).to_string()
-    }
-}
-
-// ============================================================================
-// Condition Structs (to be created by Unit 1.1)
-// ============================================================================
+});
 
 /// Price-based condition that activates an order when a contract reaches a specified price.
 ///
@@ -74,7 +60,7 @@ impl crate::ToField for TriggerMethod {
 /// - When `conditions_ignore_rth` is true on the order, monitoring extends to
 ///   after-hours trading
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::{PriceCondition, TriggerMethod};
@@ -99,7 +85,6 @@ pub struct PriceCondition {
     /// Trigger price threshold.
     pub price: f64,
     /// Method for price evaluation.
-    #[serde(serialize_with = "serialize_trigger_method", deserialize_with = "deserialize_trigger_method")]
     pub trigger_method: TriggerMethod,
     /// True to trigger when price goes above threshold, false for below.
     pub is_more: bool,
@@ -120,22 +105,6 @@ impl Default for PriceCondition {
     }
 }
 
-// Serde helpers for TriggerMethod
-fn serialize_trigger_method<S>(method: &TriggerMethod, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    serializer.serialize_i32((*method).into())
-}
-
-fn deserialize_trigger_method<'de, D>(deserializer: D) -> Result<TriggerMethod, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = i32::deserialize(deserializer)?;
-    Ok(value.into())
-}
-
 /// Time-based condition that activates an order at a specific date and time.
 ///
 /// This condition triggers when the current time passes (or is before) the specified
@@ -143,7 +112,8 @@ where
 ///
 /// # TWS Behavior
 ///
-/// - Time is evaluated based on the timezone specified in the time string
+/// - Time is evaluated based on the timezone specified in the time string; the builder
+///   always sends UTC
 /// - The condition checks continuously and triggers once the time threshold is crossed
 /// - Common use case: activate orders at market open, before close, or at specific times
 /// - Unlike `good_after_time`/`good_till_date` on the order itself, this can be combined
@@ -151,29 +121,34 @@ where
 ///
 /// # Time Format
 ///
-/// Format: "YYYYMMDD HH:MM:SS TZ"
-/// - YYYYMMDD: Year, month, day (e.g., 20251230)
-/// - HH:MM:SS: Hour, minute, second in 24-hour format
-/// - TZ: Timezone (e.g., "UTC", "US/Eastern", "America/New_York")
+/// [`TimeConditionBuilder::greater_than`] and [`less_than`](TimeConditionBuilder::less_than)
+/// take an [`OffsetDateTime`] and write it in UTC as `YYYYMMDD HH:MM:SS UTC`. TWS also accepts
+/// `YYYYMMDD-HH:MM:SS` (UTC) and `YYYYMMDD HH:MM:SS <zone>` with a TWS zone name such as
+/// `US/Eastern`; it rejects `GMT`, `Etc/UTC`, `yyyymmdd-hh:mm:ss UTC` and a date alone
+/// (error 10314, no order). Without a zone TWS reads the time as US/Eastern for a US stock,
+/// not UTC. *Live 2026-12-02, paper Gateway, server 226.*
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::TimeCondition;
 /// use ibapi::orders::OrderCondition;
+/// use time::macros::datetime;
 ///
-/// // Trigger after 2:30 PM Eastern Time on December 30, 2025
+/// // Trigger after 2:30 PM Eastern Time on December 30, 2025 (sent as 19:30 UTC)
 /// let condition = TimeCondition::builder()
-///     .greater_than("20251230 14:30:00 US/Eastern")
+///     .greater_than(datetime!(2025-12-30 14:30 -5))
 ///     .build();
+/// assert_eq!(condition.time, "20251230 19:30:00 UTC");
 ///
 /// let order_condition = OrderCondition::Time(condition);
 /// ```
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TimeCondition {
-    /// Time in format "YYYYMMDD HH:MM:SS TZ".
-    /// Example: "20251230 14:30:00 US/Eastern"
+    /// Time in format "YYYYMMDD HH:MM:SS TZ"; the builder writes `UTC`. TWS echoes it back as
+    /// zoned text, e.g. for a US stock `20251230 19:30:00 UTC` returns as
+    /// `20251230 14:30:00 US/Eastern`, so it stays a `String`.
     pub time: String,
     /// True to trigger after the time, false for before.
     pub is_more: bool,
@@ -197,7 +172,7 @@ pub struct TimeCondition {
 /// - Only applies to margin accounts; cash accounts will not trigger this condition
 /// - Common use: Submit protective orders when margin cushion falls below safe levels
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::MarginCondition;
@@ -236,14 +211,15 @@ pub struct MarginCondition {
 /// - Common use case: Place a hedge order immediately after an initial position is filled
 /// - The symbol must match exactly (case-sensitive in most cases)
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
+/// use ibapi::contracts::SecurityType;
 /// use ibapi::orders::conditions::ExecutionCondition;
 /// use ibapi::orders::OrderCondition;
 ///
 /// // Trigger when MSFT stock executes on SMART exchange
-/// let condition = ExecutionCondition::builder("MSFT", "STK", "SMART")
+/// let condition = ExecutionCondition::builder("MSFT", SecurityType::Stock, "SMART")
 ///     .build();
 ///
 /// let order_condition = OrderCondition::Execution(condition);
@@ -253,8 +229,9 @@ pub struct MarginCondition {
 pub struct ExecutionCondition {
     /// Symbol of the contract to monitor for executions.
     pub symbol: String,
-    /// Security type: "STK" (stock), "OPT" (option), "FUT" (future), "FOP" (future option), etc.
-    pub security_type: String,
+    /// Security type of the contract to monitor. `None` only on a condition TWS sent without
+    /// one; the builders always set it.
+    pub security_type: Option<SecurityType>,
     /// Exchange where execution is monitored (e.g., "SMART", "NASDAQ", "NYSE").
     pub exchange: String,
     /// True for AND condition (all conditions must be met), false for OR condition (any condition triggers).
@@ -274,7 +251,7 @@ pub struct ExecutionCondition {
 /// - When `conditions_ignore_rth` is true on the order, includes after-hours volume
 /// - Common use case: Enter positions after sufficient liquidity is established
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::VolumeCondition;
@@ -318,7 +295,7 @@ pub struct VolumeCondition {
 /// - Resets at the start of each trading session
 /// - Common use case: Momentum trading or volatility-based order activation
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::PercentChangeCondition;
@@ -347,13 +324,53 @@ pub struct PercentChangeCondition {
     pub is_conjunction: bool,
 }
 
+/// A condition whose type this crate does not model, preserved as TWS sent it.
+///
+/// Decoding keeps every field of the wire condition, so an order read from TWS and
+/// placed again sends the condition back unchanged. The payload fields are `Option`s
+/// mirroring their presence on the wire; which of them a given type uses is unknown.
+/// `is_conjunction` is the exception: an absent flag reads as `true` (AND), as it does
+/// for the modeled conditions, and is sent back explicitly.
+///
+/// Decoders construct this; the condition builders do not.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct UnknownCondition {
+    /// The unrecognized condition type discriminator.
+    pub condition_type: i32,
+    /// True for AND condition (all conditions must be met), false for OR condition (any condition triggers).
+    pub is_conjunction: bool,
+    /// Raw `isMore` flag.
+    pub is_more: Option<bool>,
+    /// Raw contract identifier.
+    pub contract_id: Option<i32>,
+    /// Raw exchange.
+    pub exchange: Option<String>,
+    /// Raw symbol.
+    pub symbol: Option<String>,
+    /// Raw security type.
+    pub security_type: Option<String>,
+    /// Raw integer percent (as carried by margin conditions).
+    pub percent: Option<i32>,
+    /// Raw percent change (as carried by percent-change conditions).
+    pub change_percent: Option<f64>,
+    /// Raw price.
+    pub price: Option<f64>,
+    /// Raw trigger method code.
+    pub trigger_method: Option<i32>,
+    /// Raw time string.
+    pub time: Option<String>,
+    /// Raw volume.
+    pub volume: Option<i32>,
+}
+
 // ============================================================================
 // Builder Types
 // ============================================================================
 
 /// Builder for [`PriceCondition`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::{PriceCondition, TriggerMethod};
@@ -366,10 +383,10 @@ pub struct PercentChangeCondition {
 /// ```
 #[derive(Debug, Clone)]
 #[must_use = "PriceConditionBuilder does nothing until you call .build()"]
-pub struct PriceConditionBuilder {
+pub struct PriceConditionBuilder<Threshold = Missing> {
     contract_id: i32,
     exchange: String,
-    price: Option<f64>,
+    price: Threshold,
     trigger_method: TriggerMethod,
     is_more: bool,
     is_conjunction: bool,
@@ -382,46 +399,96 @@ impl PriceCondition {
     ///
     /// - `contract_id`: Contract identifier for the instrument to monitor
     /// - `exchange`: Exchange where the price is monitored
-    pub fn builder(contract_id: i32, exchange: impl Into<String>) -> PriceConditionBuilder {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PriceCondition;
+    ///
+    /// let condition = PriceCondition::builder(265598, "SMART").greater_than(150.0).build();
+    /// assert_eq!(condition.price, 150.0);
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn builder(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> PriceConditionBuilder {
         PriceConditionBuilder::new(contract_id, exchange)
     }
 }
 
-impl PriceConditionBuilder {
+impl PriceConditionBuilder<Missing> {
     /// Create a new price condition builder.
     ///
     /// # Parameters
     ///
     /// - `contract_id`: Contract identifier for the instrument to monitor
     /// - `exchange`: Exchange where the price is monitored
-    pub fn new(contract_id: i32, exchange: impl Into<String>) -> Self {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PriceConditionBuilder;
+    ///
+    /// // Same as `PriceCondition::builder(..)`.
+    /// let condition = PriceConditionBuilder::new(265598, "SMART").greater_than(150.0).build();
+    /// assert_eq!(condition.price, 150.0);
+    /// ```
+    pub fn new(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> Self {
         Self {
-            contract_id,
+            contract_id: contract_id.into().value(),
             exchange: exchange.into(),
-            price: None,                            // Must be set by greater_than/less_than
+            price: Missing,
             trigger_method: TriggerMethod::Default, // Default trigger method
-            is_more: true,                          // Default: trigger when price goes above
+            is_more: true,                          // Set by greater_than/less_than
             is_conjunction: true,                   // Default: AND condition
         }
     }
 
     /// Set trigger when price is greater than the specified value.
-    pub fn greater_than(mut self, price: f64) -> Self {
-        self.price = Some(price);
-        self.is_more = true;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PriceCondition;
+    ///
+    /// let condition = PriceCondition::builder(265598, "SMART").greater_than(150.0).build();
+    /// assert_eq!(condition.price, 150.0);
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn greater_than(self, price: f64) -> PriceConditionBuilder<f64> {
+        self.threshold(price, true)
     }
 
     /// Set trigger when price is less than the specified value.
-    pub fn less_than(mut self, price: f64) -> Self {
-        self.price = Some(price);
-        self.is_more = false;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PriceCondition;
+    ///
+    /// let condition = PriceCondition::builder(265598, "SMART").less_than(140.0).build();
+    /// assert_eq!(condition.price, 140.0);
+    /// assert!(!condition.is_more);
+    /// ```
+    pub fn less_than(self, price: f64) -> PriceConditionBuilder<f64> {
+        self.threshold(price, false)
     }
 
+    /// Move to the complete state with the comparison set.
+    fn threshold(self, price: f64, is_more: bool) -> PriceConditionBuilder<f64> {
+        PriceConditionBuilder {
+            contract_id: self.contract_id,
+            exchange: self.exchange,
+            trigger_method: self.trigger_method,
+            price,
+            is_more,
+            is_conjunction: self.is_conjunction,
+        }
+    }
+}
+
+impl<Threshold> PriceConditionBuilder<Threshold> {
     /// Set the trigger method for price evaluation.
     ///
-    /// # Example
+    /// # Examples
     ///
     /// ```no_run
     /// use ibapi::orders::conditions::{PriceCondition, TriggerMethod};
@@ -439,19 +506,62 @@ impl PriceConditionBuilder {
     /// Set whether this is an AND (conjunction) or OR (disjunction) condition.
     ///
     /// Default is `true` (AND).
+    ///
+    /// Takes effect when the condition is added to `Order::conditions` directly;
+    /// `OrderBuilder::condition` / `and_condition` / `or_condition` set this flag themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PriceCondition;
+    ///
+    /// // OR with the next condition in a hand-built `Order::conditions`.
+    /// let condition = PriceCondition::builder(265598, "SMART")
+    ///     .greater_than(150.0)
+    ///     .conjunction(false)
+    ///     .build();
+    /// assert!(!condition.is_conjunction);
+    /// ```
     pub fn conjunction(mut self, is_conjunction: bool) -> Self {
         self.is_conjunction = is_conjunction;
         self
     }
+}
 
+impl PriceConditionBuilder<f64> {
     /// Build the price condition.
+    ///
+    /// # Examples
+    ///
+    /// [`OrderBuilder::condition`](crate::orders::OrderBuilder::condition) takes the builder directly;
+    /// `build()` is only needed for the [`PriceCondition`] struct itself.
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PriceCondition;
+    /// use ibapi::orders::{Order, OrderCondition};
+    ///
+    /// let condition = PriceCondition::builder(265598, "SMART").greater_than(150.0).build();
+    /// let order = Order::builder()
+    ///     .buy(100)
+    ///     .market()
+    ///     .condition(OrderCondition::Price(condition))
+    ///     .build()?;
+    /// assert_eq!(order.conditions.len(), 1);
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    ///
+    /// Only reachable once `greater_than()` or `less_than()` set the comparison:
+    ///
+    /// ```compile_fail,E0599
+    /// use ibapi::orders::conditions::PriceCondition;
+    ///
+    /// let condition = PriceCondition::builder(12345, "NASDAQ").build();
+    /// ```
     pub fn build(self) -> PriceCondition {
         PriceCondition {
             contract_id: self.contract_id,
             exchange: self.exchange,
-            price: self
-                .price
-                .expect("PriceConditionBuilder requires a price threshold; call greater_than() or less_than() before build()"),
+            price: self.price,
             trigger_method: self.trigger_method,
             is_more: self.is_more,
             is_conjunction: self.is_conjunction,
@@ -461,76 +571,176 @@ impl PriceConditionBuilder {
 
 /// Builder for [`TimeCondition`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::TimeCondition;
+/// use time::macros::datetime;
 ///
 /// let condition = TimeCondition::builder()
-///     .greater_than("20251230 23:59:59 UTC")
+///     .greater_than(datetime!(2025-12-30 23:59:59 UTC))
 ///     .build();
+/// assert_eq!(condition.time, "20251230 23:59:59 UTC");
 /// ```
 #[derive(Debug, Clone)]
 #[must_use = "TimeConditionBuilder does nothing until you call .build()"]
-pub struct TimeConditionBuilder {
-    time: Option<String>,
+pub struct TimeConditionBuilder<Threshold = Missing> {
+    time: Threshold,
     is_more: bool,
     is_conjunction: bool,
 }
 
 impl TimeCondition {
     /// Create a builder for a time condition.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::TimeCondition;
+    /// use time::macros::datetime;
+    ///
+    /// let condition = TimeCondition::builder()
+    ///     .greater_than(datetime!(2026-12-03 14:30 UTC))
+    ///     .build();
+    /// assert_eq!(condition.time, "20261203 14:30:00 UTC");
+    /// assert!(condition.is_more);
+    /// ```
     pub fn builder() -> TimeConditionBuilder {
         TimeConditionBuilder::new()
     }
 }
 
-impl TimeConditionBuilder {
+impl TimeConditionBuilder<Missing> {
     /// Create a new time condition builder.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::TimeConditionBuilder;
+    /// use time::macros::datetime;
+    ///
+    /// // Same as `TimeCondition::builder()`.
+    /// let condition = TimeConditionBuilder::new()
+    ///     .greater_than(datetime!(2026-12-03 14:30 UTC))
+    ///     .build();
+    /// assert_eq!(condition.time, "20261203 14:30:00 UTC");
+    /// ```
     pub fn new() -> Self {
         Self {
-            time: None,           // Must be set by greater_than/less_than
-            is_more: true,        // Default: trigger after time
+            time: Missing,
+            is_more: true,        // Set by greater_than/less_than
             is_conjunction: true, // Default: AND condition
         }
     }
 
-    /// Set trigger when time is greater than (after) the specified time.
+    /// Set trigger when time is greater than (after) the specified time. Sent in UTC as
+    /// `YYYYMMDD HH:MM:SS UTC`, whatever the offset, with sub-seconds dropped; see
+    /// [`TimeCondition`] for what TWS accepts and echoes.
     ///
-    /// # Parameters
+    /// # Examples
     ///
-    /// - `time`: Time in format "YYYYMMDD HH:MM:SS TZ"
-    pub fn greater_than(mut self, time: impl Into<String>) -> Self {
-        self.time = Some(time.into());
-        self.is_more = true;
-        self
+    /// ```
+    /// use ibapi::orders::conditions::TimeCondition;
+    /// use time::macros::datetime;
+    ///
+    /// let condition = TimeCondition::builder().greater_than(datetime!(2025-12-30 09:30 -5)).build();
+    /// assert_eq!(condition.time, "20251230 14:30:00 UTC");
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn greater_than(self, time: OffsetDateTime) -> TimeConditionBuilder<String> {
+        self.threshold(time.to_field(), true)
     }
 
-    /// Set trigger when time is less than (before) the specified time.
+    /// Set trigger when time is less than (before) the specified time. Sent in UTC as
+    /// `YYYYMMDD HH:MM:SS UTC`, whatever the offset, with sub-seconds dropped; see
+    /// [`TimeCondition`] for what TWS accepts and echoes.
     ///
-    /// # Parameters
+    /// # Examples
     ///
-    /// - `time`: Time in format "YYYYMMDD HH:MM:SS TZ"
-    pub fn less_than(mut self, time: impl Into<String>) -> Self {
-        self.time = Some(time.into());
-        self.is_more = false;
-        self
+    /// ```
+    /// use ibapi::orders::conditions::TimeCondition;
+    /// use time::macros::datetime;
+    ///
+    /// let condition = TimeCondition::builder().less_than(datetime!(2025-12-30 16:00 -5)).build();
+    /// assert_eq!(condition.time, "20251230 21:00:00 UTC");
+    /// assert!(!condition.is_more);
+    /// ```
+    pub fn less_than(self, time: OffsetDateTime) -> TimeConditionBuilder<String> {
+        self.threshold(time.to_field(), false)
     }
 
+    /// Move to the complete state with the comparison set.
+    fn threshold(self, time: String, is_more: bool) -> TimeConditionBuilder<String> {
+        TimeConditionBuilder {
+            time,
+            is_more,
+            is_conjunction: self.is_conjunction,
+        }
+    }
+}
+
+impl<Threshold> TimeConditionBuilder<Threshold> {
     /// Set whether this is an AND (conjunction) or OR (disjunction) condition.
     ///
     /// Default is `true` (AND).
+    ///
+    /// Takes effect when the condition is added to `Order::conditions` directly;
+    /// `OrderBuilder::condition` / `and_condition` / `or_condition` set this flag themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::TimeCondition;
+    /// use time::macros::datetime;
+    ///
+    /// // OR with the next condition in a hand-built `Order::conditions`.
+    /// let condition = TimeCondition::builder()
+    ///     .greater_than(datetime!(2026-12-03 14:30 UTC))
+    ///     .conjunction(false)
+    ///     .build();
+    /// assert!(!condition.is_conjunction);
+    /// ```
     pub fn conjunction(mut self, is_conjunction: bool) -> Self {
         self.is_conjunction = is_conjunction;
         self
     }
+}
 
+impl TimeConditionBuilder<String> {
     /// Build the time condition.
+    ///
+    /// # Examples
+    ///
+    /// [`OrderBuilder::condition`](crate::orders::OrderBuilder::condition) takes the builder directly;
+    /// `build()` is only needed for the [`TimeCondition`] struct itself.
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::TimeCondition;
+    /// use ibapi::orders::{Order, OrderCondition};
+    /// use time::macros::datetime;
+    ///
+    /// let condition = TimeCondition::builder()
+    ///     .greater_than(datetime!(2026-12-03 14:30 UTC))
+    ///     .build();
+    /// let order = Order::builder()
+    ///     .buy(100)
+    ///     .market()
+    ///     .condition(OrderCondition::Time(condition))
+    ///     .build()?;
+    /// assert_eq!(order.conditions.len(), 1);
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    ///
+    /// Only reachable once `greater_than()` or `less_than()` set the comparison:
+    ///
+    /// ```compile_fail,E0599
+    /// use ibapi::orders::conditions::TimeCondition;
+    ///
+    /// let condition = TimeCondition::builder().build();
+    /// ```
     pub fn build(self) -> TimeCondition {
         TimeCondition {
-            time: self
-                .time
-                .expect("TimeConditionBuilder requires a time value; call greater_than() or less_than() before build()"),
+            time: self.time,
             is_more: self.is_more,
             is_conjunction: self.is_conjunction,
         }
@@ -545,7 +755,7 @@ impl Default for TimeConditionBuilder {
 
 /// Builder for [`MarginCondition`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::MarginCondition;
@@ -556,57 +766,144 @@ impl Default for TimeConditionBuilder {
 /// ```
 #[derive(Debug, Clone)]
 #[must_use = "MarginConditionBuilder does nothing until you call .build()"]
-pub struct MarginConditionBuilder {
-    percent: Option<i32>,
+pub struct MarginConditionBuilder<Threshold = Missing> {
+    percent: Threshold,
     is_more: bool,
     is_conjunction: bool,
 }
 
 impl MarginCondition {
     /// Create a builder for a margin cushion condition.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::MarginCondition;
+    ///
+    /// let condition = MarginCondition::builder().greater_than(40).build();
+    /// assert_eq!(condition.percent, 40);
+    /// assert!(condition.is_more);
+    /// ```
     pub fn builder() -> MarginConditionBuilder {
         MarginConditionBuilder::new()
     }
 }
 
-impl MarginConditionBuilder {
+impl MarginConditionBuilder<Missing> {
     /// Create a new margin condition builder.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::MarginConditionBuilder;
+    ///
+    /// // Same as `MarginCondition::builder()`.
+    /// let condition = MarginConditionBuilder::new().greater_than(40).build();
+    /// assert_eq!(condition.percent, 40);
+    /// ```
     pub fn new() -> Self {
         Self {
-            percent: None,        // Must be set by greater_than/less_than
-            is_more: true,        // Default: trigger when above threshold
+            percent: Missing,
+            is_more: true,        // Set by greater_than/less_than
             is_conjunction: true, // Default: AND condition
         }
     }
 
     /// Set trigger when margin cushion is greater than the specified percentage.
-    pub fn greater_than(mut self, percent: i32) -> Self {
-        self.percent = Some(percent);
-        self.is_more = true;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::MarginCondition;
+    ///
+    /// let condition = MarginCondition::builder().greater_than(40).build();
+    /// assert_eq!(condition.percent, 40);
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn greater_than(self, percent: i32) -> MarginConditionBuilder<i32> {
+        self.threshold(percent, true)
     }
 
     /// Set trigger when margin cushion is less than the specified percentage.
-    pub fn less_than(mut self, percent: i32) -> Self {
-        self.percent = Some(percent);
-        self.is_more = false;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::MarginCondition;
+    ///
+    /// let condition = MarginCondition::builder().less_than(30).build();
+    /// assert_eq!(condition.percent, 30);
+    /// assert!(!condition.is_more);
+    /// ```
+    pub fn less_than(self, percent: i32) -> MarginConditionBuilder<i32> {
+        self.threshold(percent, false)
     }
 
+    /// Move to the complete state with the comparison set.
+    fn threshold(self, percent: i32, is_more: bool) -> MarginConditionBuilder<i32> {
+        MarginConditionBuilder {
+            percent,
+            is_more,
+            is_conjunction: self.is_conjunction,
+        }
+    }
+}
+
+impl<Threshold> MarginConditionBuilder<Threshold> {
     /// Set whether this is an AND (conjunction) or OR (disjunction) condition.
     ///
     /// Default is `true` (AND).
+    ///
+    /// Takes effect when the condition is added to `Order::conditions` directly;
+    /// `OrderBuilder::condition` / `and_condition` / `or_condition` set this flag themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::MarginCondition;
+    ///
+    /// // OR with the next condition in a hand-built `Order::conditions`.
+    /// let condition = MarginCondition::builder().greater_than(40).conjunction(false).build();
+    /// assert!(!condition.is_conjunction);
+    /// ```
     pub fn conjunction(mut self, is_conjunction: bool) -> Self {
         self.is_conjunction = is_conjunction;
         self
     }
+}
 
+impl MarginConditionBuilder<i32> {
     /// Build the margin condition.
+    ///
+    /// # Examples
+    ///
+    /// [`OrderBuilder::condition`](crate::orders::OrderBuilder::condition) takes the builder directly;
+    /// `build()` is only needed for the [`MarginCondition`] struct itself.
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::MarginCondition;
+    /// use ibapi::orders::{Order, OrderCondition};
+    ///
+    /// let condition = MarginCondition::builder().greater_than(40).build();
+    /// let order = Order::builder()
+    ///     .buy(100)
+    ///     .market()
+    ///     .condition(OrderCondition::Margin(condition))
+    ///     .build()?;
+    /// assert_eq!(order.conditions.len(), 1);
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    ///
+    /// Only reachable once `greater_than()` or `less_than()` set the comparison:
+    ///
+    /// ```compile_fail,E0599
+    /// use ibapi::orders::conditions::MarginCondition;
+    ///
+    /// let condition = MarginCondition::builder().build();
+    /// ```
     pub fn build(self) -> MarginCondition {
         MarginCondition {
-            percent: self
-                .percent
-                .expect("MarginConditionBuilder requires a percentage threshold; call greater_than() or less_than() before build()"),
+            percent: self.percent,
             is_more: self.is_more,
             is_conjunction: self.is_conjunction,
         }
@@ -621,12 +918,13 @@ impl Default for MarginConditionBuilder {
 
 /// Builder for [`ExecutionCondition`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
+/// use ibapi::contracts::SecurityType;
 /// use ibapi::orders::conditions::ExecutionCondition;
 ///
-/// let condition = ExecutionCondition::builder("AAPL", "STK", "SMART")
+/// let condition = ExecutionCondition::builder("AAPL", SecurityType::Stock, "SMART")
 ///     .conjunction(false)
 ///     .build();
 /// ```
@@ -634,7 +932,7 @@ impl Default for MarginConditionBuilder {
 #[must_use = "ExecutionConditionBuilder does nothing until you call .build()"]
 pub struct ExecutionConditionBuilder {
     symbol: String,
-    security_type: String,
+    security_type: SecurityType,
     exchange: String,
     is_conjunction: bool,
 }
@@ -645,9 +943,19 @@ impl ExecutionCondition {
     /// # Parameters
     ///
     /// - `symbol`: Symbol of the contract
-    /// - `security_type`: Security type (e.g., "STK", "OPT")
+    /// - `security_type`: Security type (e.g., [`SecurityType::Stock`])
     /// - `exchange`: Exchange where execution is monitored
-    pub fn builder(symbol: impl Into<String>, security_type: impl Into<String>, exchange: impl Into<String>) -> ExecutionConditionBuilder {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::SecurityType;
+    /// use ibapi::orders::conditions::ExecutionCondition;
+    ///
+    /// let condition = ExecutionCondition::builder("AAPL", SecurityType::Stock, "SMART").build();
+    /// assert_eq!(condition.symbol, "AAPL");
+    /// ```
+    pub fn builder(symbol: impl Into<String>, security_type: SecurityType, exchange: impl Into<String>) -> ExecutionConditionBuilder {
         ExecutionConditionBuilder::new(symbol, security_type, exchange)
     }
 }
@@ -658,12 +966,24 @@ impl ExecutionConditionBuilder {
     /// # Parameters
     ///
     /// - `symbol`: Symbol of the contract
-    /// - `security_type`: Security type (e.g., "STK", "OPT")
+    /// - `security_type`: Security type (e.g., [`SecurityType::Stock`])
     /// - `exchange`: Exchange where execution is monitored
-    pub fn new(symbol: impl Into<String>, security_type: impl Into<String>, exchange: impl Into<String>) -> Self {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::SecurityType;
+    /// use ibapi::orders::conditions::ExecutionConditionBuilder;
+    ///
+    /// // Same as `ExecutionCondition::builder(..)`.
+    /// let condition = ExecutionConditionBuilder::new("AAPL", SecurityType::Stock, "SMART")
+    ///     .build();
+    /// assert_eq!(condition.exchange, "SMART");
+    /// ```
+    pub fn new(symbol: impl Into<String>, security_type: SecurityType, exchange: impl Into<String>) -> Self {
         Self {
             symbol: symbol.into(),
-            security_type: security_type.into(),
+            security_type,
             exchange: exchange.into(),
             is_conjunction: true, // Default: AND condition
         }
@@ -672,16 +992,52 @@ impl ExecutionConditionBuilder {
     /// Set whether this is an AND (conjunction) or OR (disjunction) condition.
     ///
     /// Default is `true` (AND).
+    ///
+    /// Takes effect when the condition is added to `Order::conditions` directly;
+    /// `OrderBuilder::condition` / `and_condition` / `or_condition` set this flag themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::contracts::SecurityType;
+    /// use ibapi::orders::conditions::ExecutionCondition;
+    ///
+    /// // OR with the next condition in a hand-built `Order::conditions`.
+    /// let condition = ExecutionCondition::builder("AAPL", SecurityType::Stock, "SMART")
+    ///     .conjunction(false)
+    ///     .build();
+    /// assert!(!condition.is_conjunction);
+    /// ```
     pub fn conjunction(mut self, is_conjunction: bool) -> Self {
         self.is_conjunction = is_conjunction;
         self
     }
 
     /// Build the execution condition.
+    ///
+    /// # Examples
+    ///
+    /// [`OrderBuilder::condition`](crate::orders::OrderBuilder::condition) takes the builder directly;
+    /// `build()` is only needed for the [`ExecutionCondition`] struct itself.
+    ///
+    /// ```
+    /// use ibapi::contracts::SecurityType;
+    /// use ibapi::orders::conditions::ExecutionCondition;
+    /// use ibapi::orders::{Order, OrderCondition};
+    ///
+    /// let condition = ExecutionCondition::builder("AAPL", SecurityType::Stock, "SMART").build();
+    /// let order = Order::builder()
+    ///     .buy(100)
+    ///     .market()
+    ///     .condition(OrderCondition::Execution(condition))
+    ///     .build()?;
+    /// assert_eq!(order.conditions.len(), 1);
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
     pub fn build(self) -> ExecutionCondition {
         ExecutionCondition {
             symbol: self.symbol,
-            security_type: self.security_type,
+            security_type: Some(self.security_type),
             exchange: self.exchange,
             is_conjunction: self.is_conjunction,
         }
@@ -690,7 +1046,7 @@ impl ExecutionConditionBuilder {
 
 /// Builder for [`VolumeCondition`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::VolumeCondition;
@@ -701,10 +1057,10 @@ impl ExecutionConditionBuilder {
 /// ```
 #[derive(Debug, Clone)]
 #[must_use = "VolumeConditionBuilder does nothing until you call .build()"]
-pub struct VolumeConditionBuilder {
+pub struct VolumeConditionBuilder<Threshold = Missing> {
     contract_id: i32,
     exchange: String,
-    volume: Option<i32>,
+    volume: Threshold,
     is_more: bool,
     is_conjunction: bool,
 }
@@ -716,58 +1072,152 @@ impl VolumeCondition {
     ///
     /// - `contract_id`: Contract identifier for the instrument to monitor
     /// - `exchange`: Exchange where volume is monitored
-    pub fn builder(contract_id: i32, exchange: impl Into<String>) -> VolumeConditionBuilder {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::VolumeCondition;
+    ///
+    /// let condition = VolumeCondition::builder(265598, "SMART").greater_than(50_000_000).build();
+    /// assert_eq!(condition.volume, 50_000_000);
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn builder(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> VolumeConditionBuilder {
         VolumeConditionBuilder::new(contract_id, exchange)
     }
 }
 
-impl VolumeConditionBuilder {
+impl VolumeConditionBuilder<Missing> {
     /// Create a new volume condition builder.
     ///
     /// # Parameters
     ///
     /// - `contract_id`: Contract identifier for the instrument to monitor
     /// - `exchange`: Exchange where volume is monitored
-    pub fn new(contract_id: i32, exchange: impl Into<String>) -> Self {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::VolumeConditionBuilder;
+    ///
+    /// // Same as `VolumeCondition::builder(..)`.
+    /// let condition = VolumeConditionBuilder::new(265598, "SMART")
+    ///     .greater_than(50_000_000)
+    ///     .build();
+    /// assert_eq!(condition.volume, 50_000_000);
+    /// ```
+    pub fn new(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> Self {
         Self {
-            contract_id,
+            contract_id: contract_id.into().value(),
             exchange: exchange.into(),
-            volume: None,         // Must be set by greater_than/less_than
-            is_more: true,        // Default: trigger when above threshold
+            volume: Missing,
+            is_more: true,        // Set by greater_than/less_than
             is_conjunction: true, // Default: AND condition
         }
     }
 
     /// Set trigger when volume is greater than the specified value.
-    pub fn greater_than(mut self, volume: i32) -> Self {
-        self.volume = Some(volume);
-        self.is_more = true;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::VolumeCondition;
+    ///
+    /// let condition = VolumeCondition::builder(265598, "SMART").greater_than(50_000_000).build();
+    /// assert_eq!(condition.volume, 50_000_000);
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn greater_than(self, volume: i32) -> VolumeConditionBuilder<i32> {
+        self.threshold(volume, true)
     }
 
     /// Set trigger when volume is less than the specified value.
-    pub fn less_than(mut self, volume: i32) -> Self {
-        self.volume = Some(volume);
-        self.is_more = false;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::VolumeCondition;
+    ///
+    /// let condition = VolumeCondition::builder(265598, "SMART").less_than(1_000_000).build();
+    /// assert_eq!(condition.volume, 1_000_000);
+    /// assert!(!condition.is_more);
+    /// ```
+    pub fn less_than(self, volume: i32) -> VolumeConditionBuilder<i32> {
+        self.threshold(volume, false)
     }
 
+    /// Move to the complete state with the comparison set.
+    fn threshold(self, volume: i32, is_more: bool) -> VolumeConditionBuilder<i32> {
+        VolumeConditionBuilder {
+            contract_id: self.contract_id,
+            exchange: self.exchange,
+            volume,
+            is_more,
+            is_conjunction: self.is_conjunction,
+        }
+    }
+}
+
+impl<Threshold> VolumeConditionBuilder<Threshold> {
     /// Set whether this is an AND (conjunction) or OR (disjunction) condition.
     ///
     /// Default is `true` (AND).
+    ///
+    /// Takes effect when the condition is added to `Order::conditions` directly;
+    /// `OrderBuilder::condition` / `and_condition` / `or_condition` set this flag themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::VolumeCondition;
+    ///
+    /// // OR with the next condition in a hand-built `Order::conditions`.
+    /// let condition = VolumeCondition::builder(265598, "SMART")
+    ///     .greater_than(50_000_000)
+    ///     .conjunction(false)
+    ///     .build();
+    /// assert!(!condition.is_conjunction);
+    /// ```
     pub fn conjunction(mut self, is_conjunction: bool) -> Self {
         self.is_conjunction = is_conjunction;
         self
     }
+}
 
+impl VolumeConditionBuilder<i32> {
     /// Build the volume condition.
+    ///
+    /// # Examples
+    ///
+    /// [`OrderBuilder::condition`](crate::orders::OrderBuilder::condition) takes the builder directly;
+    /// `build()` is only needed for the [`VolumeCondition`] struct itself.
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::VolumeCondition;
+    /// use ibapi::orders::{Order, OrderCondition};
+    ///
+    /// let condition = VolumeCondition::builder(265598, "SMART").greater_than(50_000_000).build();
+    /// let order = Order::builder()
+    ///     .buy(100)
+    ///     .market()
+    ///     .condition(OrderCondition::Volume(condition))
+    ///     .build()?;
+    /// assert_eq!(order.conditions.len(), 1);
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    ///
+    /// Only reachable once `greater_than()` or `less_than()` set the comparison:
+    ///
+    /// ```compile_fail,E0599
+    /// use ibapi::orders::conditions::VolumeCondition;
+    ///
+    /// let condition = VolumeCondition::builder(12345, "NASDAQ").build();
+    /// ```
     pub fn build(self) -> VolumeCondition {
         VolumeCondition {
             contract_id: self.contract_id,
             exchange: self.exchange,
-            volume: self
-                .volume
-                .expect("VolumeConditionBuilder requires a volume threshold; call greater_than() or less_than() before build()"),
+            volume: self.volume,
             is_more: self.is_more,
             is_conjunction: self.is_conjunction,
         }
@@ -776,7 +1226,7 @@ impl VolumeConditionBuilder {
 
 /// Builder for [`PercentChangeCondition`].
 ///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use ibapi::orders::conditions::PercentChangeCondition;
@@ -787,10 +1237,10 @@ impl VolumeConditionBuilder {
 /// ```
 #[derive(Debug, Clone)]
 #[must_use = "PercentChangeConditionBuilder does nothing until you call .build()"]
-pub struct PercentChangeConditionBuilder {
+pub struct PercentChangeConditionBuilder<Threshold = Missing> {
     contract_id: i32,
     exchange: String,
-    percent: Option<f64>,
+    percent: Threshold,
     is_more: bool,
     is_conjunction: bool,
 }
@@ -802,58 +1252,152 @@ impl PercentChangeCondition {
     ///
     /// - `contract_id`: Contract identifier for the instrument to monitor
     /// - `exchange`: Exchange where price change is monitored
-    pub fn builder(contract_id: i32, exchange: impl Into<String>) -> PercentChangeConditionBuilder {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PercentChangeCondition;
+    ///
+    /// let condition = PercentChangeCondition::builder(265598, "SMART").greater_than(5.0).build();
+    /// assert_eq!(condition.percent, 5.0);
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn builder(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> PercentChangeConditionBuilder {
         PercentChangeConditionBuilder::new(contract_id, exchange)
     }
 }
 
-impl PercentChangeConditionBuilder {
+impl PercentChangeConditionBuilder<Missing> {
     /// Create a new percent change condition builder.
     ///
     /// # Parameters
     ///
     /// - `contract_id`: Contract identifier for the instrument to monitor
     /// - `exchange`: Exchange where price change is monitored
-    pub fn new(contract_id: i32, exchange: impl Into<String>) -> Self {
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PercentChangeConditionBuilder;
+    ///
+    /// // Same as `PercentChangeCondition::builder(..)`.
+    /// let condition = PercentChangeConditionBuilder::new(265598, "SMART")
+    ///     .greater_than(5.0)
+    ///     .build();
+    /// assert_eq!(condition.percent, 5.0);
+    /// ```
+    pub fn new(contract_id: impl Into<ContractId>, exchange: impl Into<String>) -> Self {
         Self {
-            contract_id,
+            contract_id: contract_id.into().value(),
             exchange: exchange.into(),
-            percent: None,        // Must be set by greater_than/less_than
-            is_more: true,        // Default: trigger when above threshold
+            percent: Missing,
+            is_more: true,        // Set by greater_than/less_than
             is_conjunction: true, // Default: AND condition
         }
     }
 
     /// Set trigger when percent change is greater than the specified value.
-    pub fn greater_than(mut self, percent: f64) -> Self {
-        self.percent = Some(percent);
-        self.is_more = true;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PercentChangeCondition;
+    ///
+    /// let condition = PercentChangeCondition::builder(265598, "SMART").greater_than(5.0).build();
+    /// assert_eq!(condition.percent, 5.0);
+    /// assert!(condition.is_more);
+    /// ```
+    pub fn greater_than(self, percent: f64) -> PercentChangeConditionBuilder<f64> {
+        self.threshold(percent, true)
     }
 
     /// Set trigger when percent change is less than the specified value.
-    pub fn less_than(mut self, percent: f64) -> Self {
-        self.percent = Some(percent);
-        self.is_more = false;
-        self
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PercentChangeCondition;
+    ///
+    /// let condition = PercentChangeCondition::builder(265598, "SMART").less_than(-5.0).build();
+    /// assert_eq!(condition.percent, -5.0);
+    /// assert!(!condition.is_more);
+    /// ```
+    pub fn less_than(self, percent: f64) -> PercentChangeConditionBuilder<f64> {
+        self.threshold(percent, false)
     }
 
+    /// Move to the complete state with the comparison set.
+    fn threshold(self, percent: f64, is_more: bool) -> PercentChangeConditionBuilder<f64> {
+        PercentChangeConditionBuilder {
+            contract_id: self.contract_id,
+            exchange: self.exchange,
+            percent,
+            is_more,
+            is_conjunction: self.is_conjunction,
+        }
+    }
+}
+
+impl<Threshold> PercentChangeConditionBuilder<Threshold> {
     /// Set whether this is an AND (conjunction) or OR (disjunction) condition.
     ///
     /// Default is `true` (AND).
+    ///
+    /// Takes effect when the condition is added to `Order::conditions` directly;
+    /// `OrderBuilder::condition` / `and_condition` / `or_condition` set this flag themselves.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PercentChangeCondition;
+    ///
+    /// // OR with the next condition in a hand-built `Order::conditions`.
+    /// let condition = PercentChangeCondition::builder(265598, "SMART")
+    ///     .greater_than(5.0)
+    ///     .conjunction(false)
+    ///     .build();
+    /// assert!(!condition.is_conjunction);
+    /// ```
     pub fn conjunction(mut self, is_conjunction: bool) -> Self {
         self.is_conjunction = is_conjunction;
         self
     }
+}
 
+impl PercentChangeConditionBuilder<f64> {
     /// Build the percent change condition.
+    ///
+    /// # Examples
+    ///
+    /// [`OrderBuilder::condition`](crate::orders::OrderBuilder::condition) takes the builder directly;
+    /// `build()` is only needed for the [`PercentChangeCondition`] struct itself.
+    ///
+    /// ```
+    /// use ibapi::orders::conditions::PercentChangeCondition;
+    /// use ibapi::orders::{Order, OrderCondition};
+    ///
+    /// let condition = PercentChangeCondition::builder(265598, "SMART").greater_than(5.0).build();
+    /// let order = Order::builder()
+    ///     .buy(100)
+    ///     .market()
+    ///     .condition(OrderCondition::PercentChange(condition))
+    ///     .build()?;
+    /// assert_eq!(order.conditions.len(), 1);
+    /// # Ok::<(), ibapi::Error>(())
+    /// ```
+    ///
+    /// Only reachable once `greater_than()` or `less_than()` set the comparison:
+    ///
+    /// ```compile_fail,E0599
+    /// use ibapi::orders::conditions::PercentChangeCondition;
+    ///
+    /// let condition = PercentChangeCondition::builder(12345, "NASDAQ").build();
+    /// ```
     pub fn build(self) -> PercentChangeCondition {
         PercentChangeCondition {
             contract_id: self.contract_id,
             exchange: self.exchange,
-            percent: self
-                .percent
-                .expect("PercentChangeConditionBuilder requires a threshold; call greater_than() or less_than() before build()"),
+            percent: self.percent,
             is_more: self.is_more,
             is_conjunction: self.is_conjunction,
         }
@@ -861,32 +1405,32 @@ impl PercentChangeConditionBuilder {
 }
 
 // From implementations to convert builders to OrderCondition
-impl From<PriceConditionBuilder> for crate::orders::OrderCondition {
-    fn from(builder: PriceConditionBuilder) -> Self {
+impl From<PriceConditionBuilder<f64>> for crate::orders::OrderCondition {
+    fn from(builder: PriceConditionBuilder<f64>) -> Self {
         crate::orders::OrderCondition::Price(builder.build())
     }
 }
 
-impl From<TimeConditionBuilder> for crate::orders::OrderCondition {
-    fn from(builder: TimeConditionBuilder) -> Self {
+impl From<TimeConditionBuilder<String>> for crate::orders::OrderCondition {
+    fn from(builder: TimeConditionBuilder<String>) -> Self {
         crate::orders::OrderCondition::Time(builder.build())
     }
 }
 
-impl From<MarginConditionBuilder> for crate::orders::OrderCondition {
-    fn from(builder: MarginConditionBuilder) -> Self {
+impl From<MarginConditionBuilder<i32>> for crate::orders::OrderCondition {
+    fn from(builder: MarginConditionBuilder<i32>) -> Self {
         crate::orders::OrderCondition::Margin(builder.build())
     }
 }
 
-impl From<VolumeConditionBuilder> for crate::orders::OrderCondition {
-    fn from(builder: VolumeConditionBuilder) -> Self {
+impl From<VolumeConditionBuilder<i32>> for crate::orders::OrderCondition {
+    fn from(builder: VolumeConditionBuilder<i32>) -> Self {
         crate::orders::OrderCondition::Volume(builder.build())
     }
 }
 
-impl From<PercentChangeConditionBuilder> for crate::orders::OrderCondition {
-    fn from(builder: PercentChangeConditionBuilder) -> Self {
+impl From<PercentChangeConditionBuilder<f64>> for crate::orders::OrderCondition {
+    fn from(builder: PercentChangeConditionBuilder<f64>) -> Self {
         crate::orders::OrderCondition::PercentChange(builder.build())
     }
 }

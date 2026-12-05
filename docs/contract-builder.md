@@ -19,7 +19,7 @@ The Contract Builder API provides a type-safe, ergonomic way to create contracts
 - [Strong Types](#strong-types)
 - [Type-State Pattern](#type-state-pattern)
 - [Error Handling](#error-handling)
-- [Migration from V1](#migration-from-v1)
+- [Typed Entry Points vs `ContractBuilder`](#typed-entry-points-vs-contractbuilder)
 - [Best Practices](#best-practices)
 
 ## Key Features
@@ -99,36 +99,36 @@ let direct_route = Contract::stock("BMW")
 
 ### Options
 
-Options require strike price and expiration date. The builder enforces these at compile time.
+Options require strike price and expiration date. The builder enforces these at compile time; `build()` returns `ValidationError::InvalidPrice` for a strike that isn't positive and finite.
 
 ```rust
 use ibapi::contracts::{Contract, ExpirationDate};
 
 // Call option
 let call = Contract::call("AAPL")
-    .strike(150.0)  // Validates positive strike price
+    .strike(150.0)  // build() checks it is positive and finite
     .expires_on(2024, 12, 20)
-    .build();
+    .build()?;
 
 // Put option with custom exchange
 let put = Contract::put("SPY")
     .strike(450.0)
-    .expires(ExpirationDate::new(2024, 3, 15))
+    .expires(ExpirationDate::new(2024, 3, 15)?)
     .on_exchange("CBOE")
     .multiplier(100)
-    .build();
+    .build()?;
 
 // Weekly options (expires next Friday)
 let weekly_call = Contract::call("QQQ")
     .strike(400.0)
     .expires_weekly()
-    .build();
+    .build()?;
 
 // Monthly options (third Friday of the month)
 let monthly_put = Contract::put("IWM")
     .strike(200.0)
     .expires_monthly()
-    .build();
+    .build()?;
 
 // Note: These won't compile (type safety!)
 // let invalid = Contract::call("AAPL").build();  // Missing strike and expiry
@@ -142,29 +142,24 @@ Futures contracts with flexible expiration options.
 ```rust
 use ibapi::contracts::{Contract, ContractMonth};
 
-// Front month contract (next expiring)
-let es_front = Contract::futures("ES")
-    .front_month()
-    .build();
-
-// Next quarterly expiration (Mar/Jun/Sep/Dec)
+// Next quarterly month (Mar/Jun/Sep/Dec), from today's date alone
 let nq_quarter = Contract::futures("NQ")
     .next_quarter()
     .build();
 
 // Futures with specific expiration
 let cl_futures = Contract::futures("CL")
-    .expires_in(ContractMonth::new(2024, 6))
+    .expires_in(ContractMonth::new(2024, 6)?)
     .build();
 
 // Custom futures on specific exchange
 let zc_futures = Contract::futures("ZC")
-    .expires_in(ContractMonth::new(2024, 12))
+    .expires_in(ContractMonth::new(2024, 12)?)
     .on_exchange("ECBOT")
     .build();
 
 // Month-less open query — enumerate every listing via contract_details(..)
-// and resolve/roll the front month yourself from each real_expiration_date.
+// and pick the month by your own roll rule.
 let es_query = Contract::futures("ES")
     .on_exchange("CME")
     .in_currency("USD")
@@ -172,11 +167,27 @@ let es_query = Contract::futures("ES")
     .build();
 ```
 
-**Note:** The futures builder leaves the multiplier field empty by default, allowing TWS to determine the correct value. Use `.multiplier()` only when needed for non-standard contracts.
+#### The front month
+
+The crate can't tell the front month from the date: ES lists only quarterly months, CL's
+contracts expire the month before their contract month, and on 2026-12-02 IB had already
+rolled GC and ZN while December was still listed. Ask TWS instead: `client.front_month`
+takes a continuous future and returns the contract IB treats as its front month, as a `FUT`.
+
+```rust
+use ibapi::contracts::Contract;
+
+let crude = Contract::continuous_futures("CL").on_exchange("NYMEX").build();
+let front = client.front_month(&crude).await?.contract;
+// CLF7 on 2026-12-02
+```
+
+**Note:** The futures builder leaves the multiplier unset (`None`) by default, allowing TWS to determine the correct value. Use `.multiplier()` only when needed for non-standard contracts.
 
 ### Continuous Futures
 
-Continuous futures cannot be used with real time data or to place orders, but only for historical data.
+Continuous futures cannot be used with real time data or to place orders, only for historical data,
+`contract_details` and `Client::front_month` (see [The front month](#the-front-month)).
 
 ```rust
 use ibapi::contracts::Contract;
@@ -228,22 +239,27 @@ let eth = Contract::crypto("ETH")
 
 ### Index
 
-Market indices with smart exchange and currency defaults.
+Market indices. The host exchange is required and differs by index (VIX on `SMART` drew
+error 200). The currency is optional: without it, contract details, historical bars and ticks,
+head timestamps and delayed market data matched the index's own currency, and a different
+currency drew error 200 in the two cases probed. See
+[wire facts](wire-facts/contracts.md#index-exchanges-that-resolve) for the indices and requests
+probed and what was not settled.
 
 ```rust
 use ibapi::contracts::Contract;
 
-// S&P 500 - automatically uses CBOE exchange and USD
-let spx = Contract::index("SPX");
+// S&P 500 on CBOE
+let spx = Contract::index("SPX").on_exchange("CBOE").build();
 
-// DAX - automatically uses EUREX exchange and EUR
-let dax = Contract::index("DAX");
+// Nasdaq-100 on NASDAQ (not CBOE)
+let ndx = Contract::index("NDX").on_exchange("NASDAQ").build();
 
-// FTSE - automatically uses FTSE exchange and GBP  
-let ftse = Contract::index("FTSE");
+// DAX on EUREX, currency stated
+let dax = Contract::index("DAX").on_exchange("EUREX").in_currency("EUR").build();
 
-// Custom index
-let custom = Contract::index("VIX");  // Defaults to SMART/USD
+// `build()` is not available until `on_exchange` is called
+// let vix = Contract::index("VIX").build();  // does not compile
 ```
 
 ### Bonds
@@ -272,34 +288,81 @@ The bond builder automatically:
 
 Complex multi-leg strategies with type-safe leg construction.
 
+`Contract::spread` takes the combo's symbol, usually the underlying: TWS rejects a combo without one (error 321), so `build()` rejects an empty symbol.
+
 ```rust
-use ibapi::contracts::{Contract, LegAction};
+use ibapi::contracts::{ButterflyLegs, CollarLegs, Contract, IronCondorLegs, LegAction};
 
 // Vertical spread
-let vertical = Contract::spread()
+let vertical = Contract::spread("AAPL")
     .vertical(11111, 22222)  // Long and short contract IDs
     .build()?;
 
-// Iron condor using convenience method
-let iron_condor = Contract::spread()
-    .iron_condor(
-        10001,  // Long put
-        10002,  // Short put
-        10003,  // Short call
-        10004   // Long call
-    )
+// Long calendar: sell the near expiry, buy the far one (same strike and right)
+let calendar = Contract::spread("AAPL")
+    .long_calendar(20001, 20002)  // Near and far contract IDs
     .build()?;
 
-// Custom butterfly spread
-let butterfly = Contract::spread()
-    .add_leg(30001, LegAction::Buy)   // Buy 1 lower strike
-        .ratio(1)
+// Straddle (same strike) and strangle (different strikes): buy a call and a put
+let straddle = Contract::spread("AAPL")
+    .straddle(40001, 40002)  // Call and put contract IDs
+    .build()?;
+
+// Butterfly: buy 1 lower, sell 2 middle, buy 1 upper
+let butterfly = Contract::spread("AAPL")
+    .butterfly(ButterflyLegs {
+        lower: 30001,
+        middle: 30002,
+        upper: 30003,
+    })
+    .build()?;
+
+// Iron condor: a put vertical plus a call vertical, legs named
+let iron_condor = Contract::spread("AAPL")
+    .iron_condor(IronCondorLegs {
+        long_put: 10001,
+        short_put: 10002,
+        short_call: 10003,
+        long_call: 10004,
+    })
+    .build()?;
+
+// Collar: buy the stock, buy a put floor, sell a call cap
+let collar = Contract::spread("AAPL")
+    .collar(CollarLegs {
+        stock: 265598,
+        put: 10005,
+        call: 10006,
+        shares_per_contract: 100,  // the option's deliverable; not always 100
+    })
+    .build()?;
+
+// Custom ratio spread: buy 1, sell 2
+let ratio_spread = Contract::spread("AAPL")
+    .add_leg(50001, LegAction::Buy)
         .done()
-    .add_leg(30002, LegAction::Sell)  // Sell 2 middle strike
+    .add_leg(50002, LegAction::Sell)
         .ratio(2)
         .done()
-    .add_leg(30003, LegAction::Buy)   // Buy 1 higher strike
-        .ratio(1)
+    .build()?;
+```
+
+`build()` also rejects legs TWS rejects or never answers: a ratio below 1, ratios with a common
+factor (2:2 is 1:1 at twice the order quantity), fewer than two legs, and the same contract id
+twice.
+
+From the leg contracts `contract_details` returns, `Contract::spread_from_legs()` derives the
+symbol (several underlyings sorted and comma-joined) and currency, and a futures leg keeps its
+exchange:
+
+```rust
+use ibapi::contracts::{Contract, LegAction};
+
+// `near` and `far`: ES futures contracts from `client.contract_details(..)`
+let calendar = Contract::spread_from_legs()
+    .leg(&near, LegAction::Sell)
+        .done()
+    .leg(&far, LegAction::Buy)
         .done()
     .build()?;
 ```
@@ -310,7 +373,7 @@ The API uses strong types instead of strings to prevent errors:
 
 ### Exchanges
 
-IBKR supports 160+ exchanges worldwide. The Exchange type provides constants for common exchanges and supports any exchange code.
+IBKR supports 160+ exchanges worldwide. `Exchange` wraps any exchange code; it has no named constants, so build one from the code.
 
 ```rust
 use ibapi::contracts::Exchange;
@@ -337,7 +400,16 @@ let contract = Contract::stock("AAPL")
 
 ### Currencies
 
-IBKR supports trading in many currencies. The Currency type provides constants for major currencies and supports any currency code.
+IBKR supports trading in many currencies. `Currency` wraps any currency code; it has no named constants, so build one from the code.
+
+`Currency::default()` is `USD`, and so is the currency of a `Contract` struct literal that ends in
+`..Default::default()`, as with the stock, option and futures builders. A contract listed only in
+another currency (an HSI future on HKFE, `700` on SEHK) draws error 200 "No security definition
+has been found" until its currency is set. An empty currency lets TWS resolve a contract with one
+listing, but is ambiguous for a stock on `SMART` listed in several currencies (error 200).
+
+A `..Default::default()` literal also takes exchange `SMART` and leaves the security type unset.
+`ContractBuilder::new()` leaves the exchange empty unless `.exchange(..)` sets one.
 
 ```rust
 use ibapi::contracts::Currency;
@@ -378,65 +450,89 @@ let right = OptionRight::Put;   // Converts to "P"
 The builders use Rust's type system to track required fields:
 
 ```rust
-use ibapi::contracts::{Contract, Missing, Symbol, Strike, ExpirationDate};
+use ibapi::builder::Missing;
+use ibapi::contracts::{Contract, ExpirationDate, OptionBuilder};
 
-// The option builder tracks which fields are set using phantom types
-let builder1: OptionBuilder<Symbol, Missing, Missing> = Contract::call("AAPL");
-let builder2: OptionBuilder<Symbol, Strike, Missing> = builder1.strike(150.0);
-let builder3: OptionBuilder<Symbol, Strike, ExpirationDate> = builder2.expires_on(2024, 12, 20);
-let contract = builder3.build();  // Build only available when all required fields are set
+// The option builder tracks which fields are set in its type parameters
+let builder1: OptionBuilder<Missing, Missing> = Contract::call("AAPL");
+let builder2: OptionBuilder<f64, Missing> = builder1.strike(150.0);
+let builder3: OptionBuilder<f64, ExpirationDate> = builder2.expires_on(2024, 12, 20);
+let contract = builder3.build()?;  // Build only available when all required fields are set
+
+// A spread tracks whether it has a leg yet
+use ibapi::contracts::{HasLegs, SpreadBuilder};
+let spread: SpreadBuilder<Missing> = Contract::spread("AAPL");
+let spread: SpreadBuilder<HasLegs> = spread.vertical(11111, 22222);
+let combo = spread.build()?;
+
+// An index needs its exchange; the type parameter holds it once set
+use ibapi::contracts::{Exchange, IndexBuilder};
+let index: IndexBuilder<Missing> = Contract::index("SPX");
+let index: IndexBuilder<Exchange> = index.on_exchange("CBOE");
+let spx = index.build();
 ```
 
 ## Error Handling
 
-The API validates inputs and returns errors for invalid data:
+The API validates inputs and returns errors for invalid data. A data value that fails a check
+(a strike, a date) is an `ibapi::builder::ValidationError`, which `OptionBuilder::build()` and
+`SpreadBuilder::build()` return as is and `ContractBuilder::build()` wraps in
+`Error::Validation`. A missing required field (an option strike, a spread's legs) is caught at
+compile time where a typed builder can, and is `Error::InvalidArgument` where it can't
+(`ContractBuilder` without a symbol):
 
 ```rust
-use ibapi::contracts::{Contract, Strike};
+use ibapi::builder::ValidationError;
+use ibapi::contracts::{Contract, ContractMonth, Strike};
 
 // Strike price validation
 let result = Strike::new(-10.0);
-assert!(result.is_err());  // Negative strikes are invalid
+assert_eq!(result, Err(ValidationError::InvalidPrice(-10.0)));  // Negative strikes are invalid
 
-// Spread validation
-let empty_spread = Contract::spread().build();
-assert!(empty_spread.is_err());  // Spreads need at least one leg
+// Spread validation: `build()` exists only after a leg; an empty symbol is a bad value
+let unnamed = Contract::spread("").vertical(11111, 22222).build();
+assert!(matches!(unnamed, Err(ValidationError::InvalidField { field: "Contract::symbol", .. })));
 
-// Option validation happens at compile time
+// Option strike validation happens in build()
+let bad_strike = Contract::call("AAPL").strike(-10.0).expires_on(2024, 12, 20).build();
+assert!(matches!(bad_strike, Err(ValidationError::InvalidPrice(_))));  // Strikes must be positive and finite
+
+// So does the expires_on date; ExpirationDate::new and ContractMonth::new check theirs
+let bad_date = Contract::call("AAPL").strike(150.0).expires_on(2024, 2, 30).build();
+assert!(bad_date.is_err());  // Not a calendar date
+assert!(ContractMonth::new(2024, 13).is_err());
+
+// Missing option fields are caught at compile time
 // This won't compile:
 // let invalid = Contract::call("AAPL").build();  // Missing required fields
 ```
 
-## Migration from V1
+## Typed Entry Points vs `ContractBuilder`
 
-If you're upgrading from the old ContractBuilder API:
+The typed entry points (`Contract::stock()`, `Contract::call()`, ...) are the
+canonical way to build contracts: required fields are enforced at compile time
+and common cases need little boilerplate.
 
-### Old V1 API
-```rust
-use ibapi::contracts::{ContractBuilder, SecurityType};
-
-let contract = ContractBuilder::new()
-    .symbol("AAPL")
-    .security_type(SecurityType::Stock)
-    .exchange("SMART")
-    .currency("USD")
-    .build()?;
-```
-
-### New V2 API
 ```rust
 use ibapi::contracts::Contract;
 
 let contract = Contract::stock("AAPL").build();
 ```
 
-### Key Differences
+`ContractBuilder::new()` is the field-minimal escape hatch for security types
+with no typed entry point (warrants, `contract_id`-only lookups, ...). It
+checks fields at runtime, so `build()` returns a `Result`.
 
-1. **Entry Points**: Use `Contract::stock()`, `Contract::call()`, etc. instead of `ContractBuilder::new()`
-2. **Type Safety**: Required fields enforced at compile time
-3. **Strong Types**: Use `Exchange::from("SMART")` for type safety or pass string literals directly to builder methods
-4. **Smart Defaults**: Less boilerplate for common cases
-5. **No Runtime Validation**: Invalid states prevented by the type system
+```rust
+use ibapi::contracts::{ContractBuilder, SecurityType};
+
+let warrant = ContractBuilder::new()
+    .symbol("AAPL")
+    .security_type(SecurityType::Warrant)
+    .exchange("SMART")
+    .currency("USD")
+    .build()?;
+```
 
 ## Best Practices
 

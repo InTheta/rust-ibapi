@@ -4,10 +4,12 @@ on:
   pull_request:
     branches:
       - main
+      - release/7.x
       - v2-stable
   push:
     branches:
       - main
+      - release/7.x
       - v2-stable
 
 env:
@@ -25,8 +27,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        feature: [sync, async]
-    name: CI ${{ matrix.feature }}
+        # One leg per genuinely distinct feature configuration. `default =
+        # ["async"]` and cargo features are additive, so `--features sync` leaves
+        # the async client enabled — it is NOT the sync-only build, which is why
+        # the flags are spelled out per leg instead of interpolating a name.
+        # See docs/rules/parity/feature-matrix.md.
+        include:
+          - name: async
+            flags: ""
+          - name: sync
+            flags: "--no-default-features --features sync"
+          - name: all-features
+            flags: "--all-features"
+    name: CI ${{ matrix.name }}
 
     steps:
       - name: Checkout code
@@ -41,7 +54,7 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.feature }}
+          key: ${{ matrix.name }}
           cache-on-failure: true
           # Cache target directory for each feature set separately
           cache-targets: true
@@ -54,27 +67,96 @@ jobs:
 
       # Build with optimizations for faster subsequent steps
       - name: Build
-        run: cargo build --features ${{ matrix.feature }}
+        run: cargo build ${{ matrix.flags }}
 
       # Run clippy before tests to catch issues early
       - name: Run clippy
-        run: cargo clippy --all-targets --features ${{ matrix.feature }} -- -D warnings
+        run: cargo clippy --all-targets ${{ matrix.flags }} -- -D warnings
 
       # Run tests
       - name: Run tests
-        run: cargo test --features ${{ matrix.feature }}
+        run: cargo test ${{ matrix.flags }}
 
       # Build examples (only if previous steps pass)
       - name: Build examples
-        run: cargo build --examples --features ${{ matrix.feature }}
+        run: cargo build --examples ${{ matrix.flags }}
 
       # Build documentation
       - name: Build documentation
-        run: cargo doc --no-deps --features ${{ matrix.feature }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps ${{ matrix.flags }}
 
       # Check that benches compile (if any exist)
       - name: Check benches compile
-        run: cargo check --benches --features ${{ matrix.feature }} || true
+        run: cargo check --benches ${{ matrix.flags }} || true
+
+  # Library must build on the declared rust-version (Cargo.toml). The
+  # repo's rust-toolchain.toml pins the dev toolchain, so call +1.88 explicitly.
+  msrv:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: async
+            flags: ""
+          - name: sync
+            flags: "--no-default-features --features sync"
+          - name: all-features
+            flags: "--all-features"
+    name: MSRV ${{ matrix.name }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.88
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv-${{ matrix.name }}
+
+      - name: Check library
+        run: cargo +1.88 check -p ibapi --lib ${{ matrix.flags }}
+
+  # The async client on WASI: no tokio `net`, so a stray TCP use outside the
+  # wasm gate breaks this build. The example connects through `connector`.
+  wasm:
+    runs-on: ubuntu-latest
+    name: wasm32-wasip2
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: wasm32-wasip2
+          components: clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm
+          workspaces: |
+            .
+            examples/wasi
+
+      - name: Clippy, async only
+        run: cargo clippy --lib --target wasm32-wasip2 --no-default-features --features async -- -D warnings
+
+      - name: Clippy, all features
+        run: cargo clippy --lib --target wasm32-wasip2 --all-features -- -D warnings
+
+      - name: Build WASI example
+        working-directory: examples/wasi
+        run: |
+          cargo clippy -- -D warnings
+          cargo build
 
   # Separate minimal job for basic checks that don't need feature matrix
   basic-checks:
@@ -97,6 +179,10 @@ jobs:
       - name: Check Cargo.toml
         run: |
           cargo metadata --format-version 1 > /dev/null
+
+      # Validate the docs/rules/ knowledge graph and its AGENTS.md index
+      - name: Check rules graph
+        run: ./tools/check-rules-graph.sh
           
       # Audit dependencies for security vulnerabilities
       - name: Security audit

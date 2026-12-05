@@ -1,17 +1,19 @@
 //! Market data types and functionality
 
-/// Request builders shared by market data workflows.
-pub mod builder;
 /// Historical market data models and client APIs.
 pub mod historical;
 /// Real-time streaming market data helpers.
 pub mod realtime;
 
+mod common;
+mod ticks;
+pub use ticks::{QuoteSide, TickAttributeBidAsk, TickAttributeLast, TickBidAsk, TickLast, TickMidpoint};
+
 use serde::{Deserialize, Serialize};
 
 /// Specifies whether to include only regular trading hours or extended hours
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TradingHours {
     /// Regular Trading Hours only (RTH)
     #[default]
@@ -22,11 +24,29 @@ pub enum TradingHours {
 
 impl TradingHours {
     /// Returns true if only regular trading hours should be used
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::market_data::TradingHours;
+    ///
+    /// assert!(TradingHours::Regular.use_rth());
+    /// assert!(!TradingHours::Extended.use_rth());
+    /// ```
     pub fn use_rth(&self) -> bool {
         matches!(self, TradingHours::Regular)
     }
 
     /// Creates TradingHours from a boolean use_rth value
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::market_data::TradingHours;
+    ///
+    /// assert_eq!(TradingHours::from_use_rth(true), TradingHours::Regular);
+    /// assert_eq!(TradingHours::from_use_rth(false), TradingHours::Extended);
+    /// ```
     pub fn from_use_rth(use_rth: bool) -> Self {
         if use_rth {
             TradingHours::Regular
@@ -36,19 +56,20 @@ impl TradingHours {
     }
 }
 
-/// Whether a tick-by-tick subscription should drop tick size information.
+/// Whether a bid/ask tick request ignores size changes.
 ///
-/// IBKR's bid/ask tick-by-tick request honors this flag; the other tick types
-/// (`Last` / `AllLast` / `MidPoint`) ignore it on the wire. Exposed only on
-/// the `.bid_ask(...)` terminals of
+/// IBKR's bid/ask tick requests, tick-by-tick and historical, honor this flag;
+/// the other tick types (`Last` / `AllLast` / `MidPoint`) ignore it on the wire.
+/// Exposed only on the `.bid_ask(...)` terminals of
 /// [`HistoricalTicksBuilder`](crate::market_data::historical::HistoricalTicksBuilder)
 /// and [`TickByTickBuilder`](crate::market_data::realtime::TickByTickBuilder).
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IgnoreSize {
-    /// Tick sizes are omitted from the response.
+    /// Updates that change only a size are not sent; each update still carries its sizes
+    /// (`docs/wire-facts/market-data.md#tick-by-tick-sizes-and-ignoresize`).
     Yes,
-    /// Tick sizes are included in the response.
+    /// Every update is sent, including those that change only a size.
     No,
 }
 
@@ -59,7 +80,7 @@ pub enum IgnoreSize {
 /// Used by
 /// [`MarketDepthBuilder`](crate::market_data::realtime::MarketDepthBuilder).
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum SmartDepth {
     /// Aggregate the order book across exchanges.
     Yes,
@@ -69,51 +90,28 @@ pub enum SmartDepth {
 }
 
 /// Market data type for switching between real-time and frozen/delayed.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarketDataType {
-    /// Sentinel for values not recognized by this client (forward compatibility).
-    /// Decode-only in spirit — encoding sends `0`, which TWS will reject.
-    Unknown = 0,
-    /// Live market data
+    /// Live market data. Wire code `1`.
+    Realtime,
+    /// Frozen market data (for when market is closed). Wire code `2`.
+    Frozen,
+    /// Delayed market data (usually 15-20 minutes). Wire code `3`.
+    Delayed,
+    /// Delayed frozen market data. Wire code `4`.
+    DelayedFrozen,
+    /// Market data type code not modeled by this version of the API, carried as received.
+    /// An absent type decodes as `Unknown(0)`. Sent as-is by `switch_market_data_type`.
+    Unknown(i32),
+}
+
+impl_wire_code!(MarketDataType {
     Realtime = 1,
-    /// Frozen market data (for when market is closed)
     Frozen = 2,
-    /// Delayed market data (usually 15-20 minutes)
     Delayed = 3,
-    /// Delayed frozen market data
     DelayedFrozen = 4,
-}
-
-impl From<i32> for MarketDataType {
-    fn from(value: i32) -> Self {
-        match value {
-            1 => Self::Realtime,
-            2 => Self::Frozen,
-            3 => Self::Delayed,
-            4 => Self::DelayedFrozen,
-            _ => Self::Unknown,
-        }
-    }
-}
-
-pub(crate) mod encoders {
-    use crate::Error;
-
-    use super::MarketDataType;
-
-    pub(crate) fn encode_request_market_data_type(market_data_type: MarketDataType) -> Result<Vec<u8>, Error> {
-        use prost::Message;
-        let request = crate::proto::MarketDataTypeRequest {
-            market_data_type: Some(market_data_type as i32),
-        };
-        Ok(crate::messages::encode_protobuf_message(
-            crate::messages::OutgoingMessages::RequestMarketDataType as i32,
-            &request.encode_to_vec(),
-        ))
-    }
-}
+});
 
 #[cfg(test)]
-#[path = "tests.rs"]
+#[path = "mod_tests.rs"]
 mod tests;

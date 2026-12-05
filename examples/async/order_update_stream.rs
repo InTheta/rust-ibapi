@@ -46,11 +46,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
                 Ok(OrderUpdate::OpenOrder(order_data)) => {
                     println!("Open Order Update:");
-                    println!("  Order ID: {}", order_data.order_id);
+                    println!("  Order ID: {}", order_data.order.order_id);
                     println!("  Symbol: {}", order_data.contract.symbol);
                     println!("  Action: {:?}", order_data.order.action);
                     println!("  Quantity: {}", order_data.order.total_quantity);
-                    println!("  Order Type: {}", order_data.order.order_type);
+                    println!("  Order Type: {:?}", order_data.order.order_type);
                     println!("  Status: {}", order_data.order_state.status);
                 }
                 Ok(OrderUpdate::ExecutionData(exec_data)) => {
@@ -62,10 +62,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     println!("  Price: {}", exec_data.execution.price);
                     println!("  Time: {}", exec_data.execution.time);
                 }
-                Ok(OrderUpdate::CommissionReport(report)) => {
+                Ok(OrderUpdate::OrderBound(binding)) => println!("Order binding: {binding:?}"),
+                Ok(OrderUpdate::CommissionAndFeesReport(report)) => {
                     println!("Commission Report:");
                     println!("  Execution ID: {}", report.execution_id);
-                    println!("  Commission: {} {}", report.commission, report.currency);
+                    println!("  Commission: {} {}", report.commission_and_fees, report.currency);
                 }
                 Err(e) => {
                     eprintln!("Error in order stream: {e:?}");

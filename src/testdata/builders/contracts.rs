@@ -255,15 +255,28 @@ impl RequestEncoder for CalculateImpliedVolatilityRequestBuilder {
 }
 
 // CancelOptionPrice / CancelImpliedVolatility builders intentionally omitted:
-// the production cancel path goes through `OptionComputation::cancel_message`
-// in `stream_decoders`, which is exercised end-to-end by `test_cancel_messages`.
+// the option one-shots send them on drop (`OptionPriceRequest`,
+// `ImpliedVolatilityRequest`), and `cancel_messages` exercises the encoders.
+// --- ContractDataEnd (msg 52) ---
+
+request_id_response_builder!(ContractDataEndResponse, ContractDataEnd);
+
+impl ContractDataEndResponse {
+    pub fn request_id(mut self, v: i32) -> Self {
+        self.request_id = v;
+        self
+    }
+}
+
 single_req_id_request_builder!(CancelContractDataRequestBuilder, CancelContractData, OutgoingMessages::CancelContractData);
 
 #[derive(Clone, Debug)]
 pub struct OptionChainRequestBuilder {
     pub request_id: i32,
     pub symbol: String,
-    pub exchange: String,
+    /// `None` omits the field, as `option_chain` does for a stock underlying; a
+    /// futures underlying (`futures_option_chain`) sends one.
+    pub fut_fop_exchange: Option<String>,
     pub security_type: SecurityType,
     pub contract_id: i32,
 }
@@ -273,7 +286,7 @@ impl Default for OptionChainRequestBuilder {
         Self {
             request_id: TEST_REQ_ID_FIRST,
             symbol: String::new(),
-            exchange: String::new(),
+            fut_fop_exchange: None,
             security_type: SecurityType::Stock,
             contract_id: 0,
         }
@@ -289,8 +302,8 @@ impl OptionChainRequestBuilder {
         self.symbol = v.into();
         self
     }
-    pub fn exchange(mut self, v: impl Into<String>) -> Self {
-        self.exchange = v.into();
+    pub fn fut_fop_exchange(mut self, v: Option<&str>) -> Self {
+        self.fut_fop_exchange = v.map(str::to_string);
         self
     }
     pub fn security_type(mut self, v: SecurityType) -> Self {
@@ -311,7 +324,7 @@ impl RequestEncoder for OptionChainRequestBuilder {
         proto::SecDefOptParamsRequest {
             req_id: Some(self.request_id),
             underlying_symbol: Some(self.symbol.clone()),
-            fut_fop_exchange: Some(self.exchange.clone()),
+            fut_fop_exchange: self.fut_fop_exchange.clone(),
             underlying_sec_type: Some(self.security_type.to_string()),
             underlying_con_id: Some(self.contract_id),
         }
@@ -332,7 +345,8 @@ pub struct ContractDataResponse {
     pub symbol: String,
     pub security_type: String,
     pub last_trade_date_or_contract_month: String,
-    pub multiplier: String,
+    pub last_trade_date: String,
+    pub multiplier: Option<f64>,
     pub exchange: String,
     pub primary_exchange: String,
     pub currency: String,
@@ -347,8 +361,10 @@ pub struct ContractDataResponse {
     pub category: String,
     pub subcategory: String,
     pub time_zone_id: String,
+    pub under_contract_id: i32,
     pub stock_type: String,
-    /// Default `"1"` is load-bearing — `test_contract_details` validators assert `min_size == 1.0`.
+    pub settlement_method: String,
+    /// Default `"1"` is load-bearing — `contract_details` validators assert `min_size == 1.0`.
     pub min_size: String,
     /// Default `"1"` is load-bearing — see `min_size`.
     pub size_increment: String,
@@ -362,9 +378,10 @@ impl Default for ContractDataResponse {
             request_id: TEST_REQ_ID_FIRST,
             contract_id: 0,
             symbol: String::new(),
-            security_type: String::new(),
+            security_type: "STK".to_string(),
             last_trade_date_or_contract_month: String::new(),
-            multiplier: String::new(),
+            last_trade_date: String::new(),
+            multiplier: None,
             exchange: String::new(),
             primary_exchange: String::new(),
             currency: String::new(),
@@ -379,7 +396,9 @@ impl Default for ContractDataResponse {
             category: String::new(),
             subcategory: String::new(),
             time_zone_id: String::new(),
+            under_contract_id: 0,
             stock_type: String::new(),
+            settlement_method: String::new(),
             min_size: "1".to_string(),
             size_increment: "1".to_string(),
             suggested_size_increment: "100".to_string(),
@@ -408,8 +427,13 @@ impl ContractDataResponse {
         self.last_trade_date_or_contract_month = v.into();
         self
     }
-    pub fn multiplier(mut self, v: impl Into<String>) -> Self {
-        self.multiplier = v.into();
+    pub fn last_trade_date(mut self, v: impl Into<String>) -> Self {
+        self.last_trade_date = v.into();
+        self
+    }
+
+    pub fn multiplier(mut self, v: Option<f64>) -> Self {
+        self.multiplier = v;
         self
     }
     pub fn exchange(mut self, v: impl Into<String>) -> Self {
@@ -468,8 +492,17 @@ impl ContractDataResponse {
         self.time_zone_id = v.into();
         self
     }
+    pub fn under_contract_id(mut self, v: i32) -> Self {
+        self.under_contract_id = v;
+        self
+    }
+
     pub fn stock_type(mut self, v: impl Into<String>) -> Self {
         self.stock_type = v.into();
+        self
+    }
+    pub fn settlement_method(mut self, v: impl Into<String>) -> Self {
+        self.settlement_method = v.into();
         self
     }
 }
@@ -485,11 +518,8 @@ impl ResponseProtoEncoder for ContractDataResponse {
                 symbol: some_str(&self.symbol),
                 sec_type: some_str(&self.security_type),
                 last_trade_date_or_contract_month: some_str(&self.last_trade_date_or_contract_month),
-                multiplier: if self.multiplier.is_empty() {
-                    None
-                } else {
-                    self.multiplier.parse().ok()
-                },
+                last_trade_date: some_str(&self.last_trade_date),
+                multiplier: self.multiplier,
                 exchange: some_str(&self.exchange),
                 primary_exch: some_str(&self.primary_exchange),
                 currency: some_str(&self.currency),
@@ -507,7 +537,9 @@ impl ResponseProtoEncoder for ContractDataResponse {
                 category: some_str(&self.category),
                 subcategory: some_str(&self.subcategory),
                 time_zone_id: some_str(&self.time_zone_id),
+                under_con_id: (self.under_contract_id != 0).then_some(self.under_contract_id),
                 stock_type: some_str(&self.stock_type),
+                settlement_method: some_str(&self.settlement_method),
                 min_size: some_str(&self.min_size),
                 size_increment: some_str(&self.size_increment),
                 suggested_size_increment: some_str(&self.suggested_size_increment),
@@ -758,6 +790,10 @@ pub fn cancel_contract_data_request() -> CancelContractDataRequestBuilder {
 
 pub fn option_chain_request() -> OptionChainRequestBuilder {
     OptionChainRequestBuilder::default()
+}
+
+pub fn contract_data_end() -> ContractDataEndResponse {
+    ContractDataEndResponse::default()
 }
 
 pub fn contract_data() -> ContractDataResponse {
