@@ -2,6 +2,16 @@
 
 This guide describes all order types supported by rust-ibapi and demonstrates how to create each type using the fluent API.
 
+## EARLY pre-session
+
+For eligible US stocks on TWS API 10.53.01 / server version 228 and later, set
+`Order::include_early = true` on a SMART-routed order to include the EARLY
+pre-session and the extended session. Set `Order::conditions_include_early` to
+evaluate order conditions during the pre-session.
+
+For an EARLY-only limit order, set the contract's exchange to `EARLY` and
+leave `Order::outside_rth` false. See [IBKR's routing instructions](https://www.interactivebrokers.com/docs/tws-api/doc/orders/place-order).
+
 ## Table of Contents
 
 - [Basic Order Types](#basic-order-types)

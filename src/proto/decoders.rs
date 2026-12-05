@@ -323,6 +323,8 @@ pub fn decode_order(proto: &proto::Order) -> Order {
     order.professional_customer = proto.professional_customer.unwrap_or_default();
     order.bond_accrued_interest = s(&proto.bond_accrued_interest);
     order.include_overnight = proto.include_overnight.unwrap_or_default();
+    order.include_early = proto.include_early.unwrap_or_default();
+    order.conditions_include_early = proto.conditions_include_early.unwrap_or_default();
     order.manual_order_indicator = proto.manual_order_indicator;
     order.submitter = s(&proto.submitter);
 

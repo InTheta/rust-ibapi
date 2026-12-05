@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Support IBKR's EARLY pre-session via `Order::include_early` and `Order::conditions_include_early` on server version 228 and later.
+
 ## [3.3.0] - 2026-07-16
 
 ### Added

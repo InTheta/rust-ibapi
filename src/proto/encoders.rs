@@ -270,6 +270,8 @@ pub fn encode_order(order: &Order) -> proto::Order {
         professional_customer: some_bool(order.professional_customer),
         bond_accrued_interest: some_str(&order.bond_accrued_interest),
         include_overnight: some_bool(order.include_overnight),
+        include_early: some_bool(order.include_early),
+        conditions_include_early: some_bool(order.conditions_include_early),
         manual_order_indicator: order.manual_order_indicator,
         submitter: some_str(&order.submitter),
         auto_cancel_parent: some_bool(order.auto_cancel_parent),

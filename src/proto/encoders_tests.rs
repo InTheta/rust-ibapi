@@ -250,3 +250,36 @@ fn test_tag_values_to_map() {
     assert_eq!(map.get("k1").unwrap(), "v1");
     assert_eq!(map.get("k2").unwrap(), "v2");
 }
+
+#[test]
+fn early_flags_use_official_wire_tags_and_round_trip() {
+    use prost::Message;
+
+    let default = encode_order(&Order::default());
+    assert_eq!(default.include_early, None);
+    assert_eq!(default.conditions_include_early, None);
+
+    let order = Order {
+        include_early: true,
+        conditions_include_early: true,
+        ..Default::default()
+    };
+    let encoded = encode_order(&order);
+    assert_eq!(encoded.include_early, Some(true));
+    assert_eq!(encoded.conditions_include_early, Some(true));
+    let flags = proto::Order {
+        include_early: encoded.include_early,
+        conditions_include_early: encoded.conditions_include_early,
+        ..Default::default()
+    };
+    // Boolean protobuf fields 146 and 147, each with value true.
+    let wire = [0x90, 0x09, 0x01, 0x98, 0x09, 0x01];
+    assert_eq!(flags.encode_to_vec(), wire);
+
+    let decoded = crate::proto::decoders::decode_order(&proto::Order::decode(&wire[..]).unwrap());
+    assert!(decoded.include_early);
+    assert!(decoded.conditions_include_early);
+    let legacy = crate::proto::decoders::decode_order(&default);
+    assert!(!legacy.include_early);
+    assert!(!legacy.conditions_include_early);
+}

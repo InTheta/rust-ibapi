@@ -1323,6 +1323,10 @@ pub struct Order {
     /// hedge orders
     #[prost(int32, optional, tag = "144")]
     pub hedge_max_size: ::core::option::Option<i32>,
+    #[prost(bool, optional, tag = "146")]
+    pub include_early: ::core::option::Option<bool>,
+    #[prost(bool, optional, tag = "147")]
+    pub conditions_include_early: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OrderAllocation {

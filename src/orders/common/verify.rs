@@ -191,6 +191,14 @@ pub(crate) fn verify_order(client: &impl VersionedClient, order: &Order, _order_
         client.check_version(server_versions::HEDGE_MAX_SIZE, "It does not support hedge_max_size parameter")?
     }
 
+    if order.include_early {
+        client.check_version(server_versions::EARLY_SESSION, "It does not support include_early parameter")?;
+    }
+
+    if order.conditions_include_early {
+        client.check_version(server_versions::EARLY_SESSION, "It does not support conditions_include_early parameter")?;
+    }
+
     Ok(())
 }
 
@@ -228,4 +236,38 @@ pub(crate) fn verify_order_contract(client: &impl VersionedClient, contract: &Co
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Server(i32);
+
+    impl VersionedClient for Server {
+        fn check_version(&self, required: i32, message: &str) -> Result<(), Error> {
+            if self.0 < required {
+                return Err(Error::ServerVersion(required, self.0, message.to_owned()));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn early_flags_require_server_228() {
+        let include_early = Order {
+            include_early: true,
+            ..Default::default()
+        };
+        let conditions_include_early = Order {
+            conditions_include_early: true,
+            ..Default::default()
+        };
+
+        for order in [include_early, conditions_include_early] {
+            assert!(matches!(verify_order(&Server(227), &order, 1), Err(Error::ServerVersion(228, 227, _))));
+            assert!(verify_order(&Server(228), &order, 1).is_ok());
+        }
+        assert!(verify_order(&Server(227), &Order::default(), 1).is_ok());
+    }
 }

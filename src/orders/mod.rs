@@ -476,6 +476,12 @@ pub struct Order {
     pub bond_accrued_interest: String,
     /// Include overnight trading.
     pub include_overnight: bool,
+    /// Include the EARLY pre-session for SMART-routed orders. Requires server version 228.
+    #[serde(default)]
+    pub include_early: bool,
+    /// Evaluate order conditions during the EARLY pre-session. Requires server version 228.
+    #[serde(default)]
+    pub conditions_include_early: bool,
     /// Manual order indicator.
     pub manual_order_indicator: Option<i32>,
     /// Identifies the submitter of the order.
@@ -627,6 +633,8 @@ impl Default for Order {
             professional_customer: false,
             bond_accrued_interest: String::new(),
             include_overnight: false,
+            include_early: false,
+            conditions_include_early: false,
             manual_order_indicator: None,
             submitter: String::new(),
         }
