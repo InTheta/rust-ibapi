@@ -1,88 +1,132 @@
+#[cfg(feature = "utoipa")]
 use super::*;
-use time::macros::date;
 
+// Guards the crate-root `utoipa` alias and the wire-form schemas: strings, hand-written (`Expiry`)
+// or from `impl_wire_enum!` / `impl_wire_string_serde!`, and integers from `impl_wire_code!`. A
+// closed enum's schema lists its codes; an open one's accepts any value.
+#[cfg(feature = "utoipa")]
 #[test]
-fn bool_to_field_renders_one_or_zero() {
-    assert_eq!(true.to_field(), "1");
-    assert_eq!(false.to_field(), "0");
-}
+fn utoipa_schemas_resolve() {
+    use serde_json::json;
+    use utoipa::PartialSchema;
 
-#[test]
-fn string_to_field_clones_value() {
-    let s = String::from("AAPL");
-    assert_eq!(s.to_field(), "AAPL");
-}
+    let to_json = |schema| serde_json::to_value(schema).unwrap();
 
-#[test]
-fn str_to_field_round_trips() {
-    let s: &str = "MSFT";
-    assert_eq!(s.to_field(), "MSFT");
-}
+    for (name, schema) in [
+        ("OrderStatusKind", to_json(orders::OrderStatusKind::schema())),
+        ("Expiry", to_json(contracts::Expiry::schema())),
+        ("TimeInForce", to_json(orders::TimeInForce::schema())),
+        ("OrderType", to_json(orders::OrderType::schema())),
+    ] {
+        assert_eq!(schema, json!({ "type": "string" }), "open {name} schema");
+    }
 
-#[test]
-fn usize_to_field_decimal() {
-    let n: usize = 42;
-    assert_eq!(n.to_field(), "42");
-}
+    // Written independently of the macros' variant lists.
+    for (name, schema, codes) in [
+        ("Action", to_json(orders::Action::schema()), json!(["BUY", "SELL", "SSHORT", "SLONG"])),
+        ("LegAction", to_json(contracts::LegAction::schema()), json!(["BUY", "SELL", "SSHORT"])),
+        ("OptionRight", to_json(contracts::OptionRight::schema()), json!(["C", "P"])),
+        (
+            "ExecutionFilterSide",
+            to_json(orders::ExecutionFilterSide::schema()),
+            json!(["BUY", "SELL"]),
+        ),
+        ("ExecutionSide", to_json(orders::ExecutionSide::schema()), json!(["BOT", "SLD"])),
+        (
+            "realtime WhatToShow",
+            to_json(market_data::realtime::WhatToShow::schema()),
+            json!(["TRADES", "MIDPOINT", "BID", "ASK", "AGGTRADES"]),
+        ),
+        (
+            "historical WhatToShow",
+            to_json(market_data::historical::WhatToShow::schema()),
+            json!([
+                "TRADES",
+                "MIDPOINT",
+                "BID",
+                "ASK",
+                "BID_ASK",
+                "AGGTRADES",
+                "HISTORICAL_VOLATILITY",
+                "OPTION_IMPLIED_VOLATILITY",
+                "FEE_RATE",
+                "SCHEDULE",
+                "ADJUSTED_LAST"
+            ]),
+        ),
+        (
+            "BarSize",
+            to_json(market_data::historical::BarSize::schema()),
+            json!([
+                "1 secs", "5 secs", "10 secs", "15 secs", "30 secs", "1 min", "2 mins", "3 mins", "4 mins", "5 mins", "10 mins", "15 mins",
+                "20 mins", "30 mins", "1 hour", "2 hours", "3 hours", "4 hours", "8 hours", "1 day", "1 week", "1 month"
+            ]),
+        ),
+    ] {
+        assert_eq!(schema, json!({ "type": "string", "enum": codes }), "closed {name} schema");
+    }
 
-#[test]
-fn i32_to_field_handles_negatives() {
-    let n: i32 = -7;
-    assert_eq!(n.to_field(), "-7");
-    assert_eq!(0_i32.to_field(), "0");
-}
+    for (name, schema, codes) in [
+        ("FaDataType", to_json(accounts::FaDataType::schema()), json!([1, 3])),
+        ("ServerLogLevel", to_json(accounts::ServerLogLevel::schema()), json!([1, 2, 3, 4, 5])),
+    ] {
+        assert_eq!(
+            schema,
+            json!({ "type": "integer", "format": "int32", "enum": codes }),
+            "closed {name} schema"
+        );
+    }
 
-#[test]
-fn f64_to_field_decimal() {
-    let n: f64 = 1.5;
-    assert_eq!(n.to_field(), "1.5");
-}
+    // The two `WhatToShow`s list different codes, so they register as distinct components.
+    use utoipa::ToSchema;
+    assert_eq!(market_data::historical::WhatToShow::name(), "HistoricalWhatToShow");
+    assert_eq!(market_data::realtime::WhatToShow::name(), "RealtimeWhatToShow");
+    assert_eq!(orders::Action::name(), "Action");
 
-#[test]
-fn option_string_some_emits_value_none_emits_empty() {
-    assert_eq!(Some(String::from("X")).to_field(), "X");
-    let none: Option<String> = None;
-    assert_eq!(none.to_field(), "");
-}
+    // Data-carrying slot enums: derived schemas whose `ThirdParty` holds the location.
+    for (name, schema) in [
+        ("ShortSaleSlot", to_json(orders::ShortSaleSlot::schema())),
+        ("HedgeShortSale", to_json(orders::HedgeShortSale::schema())),
+    ] {
+        let variants = schema["oneOf"].as_array().unwrap_or_else(|| panic!("{name} schema is a oneOf: {schema}"));
+        let third_party = variants
+            .iter()
+            .find_map(|v| v["properties"].get("ThirdParty"))
+            .unwrap_or_else(|| panic!("{name} schema has a ThirdParty variant: {schema}"));
+        assert_eq!(
+            third_party["properties"]["designated_location"]["type"], "string",
+            "{name} ThirdParty location: {schema}"
+        );
+    }
 
-#[test]
-fn option_str_some_emits_value_none_emits_empty() {
-    assert_eq!(Some("Y").to_field(), "Y");
-    let none: Option<&str> = None;
-    assert_eq!(none.to_field(), "");
-}
+    for (name, schema) in [
+        ("OcaType", to_json(orders::OcaType::schema())),
+        ("TickType", to_json(contracts::tick_types::TickType::schema())),
+    ] {
+        assert_eq!(schema["type"], "integer", "open {name} schema: {schema}");
+        assert!(schema.get("enum").is_none(), "open {name} schema lists no codes: {schema}");
+    }
 
-#[test]
-fn option_i32_some_emits_value_none_emits_empty() {
-    assert_eq!(Some(123_i32).to_field(), "123");
-    let none: Option<i32> = None;
-    assert_eq!(none.to_field(), "");
-}
-
-#[test]
-fn option_f64_some_emits_value_none_emits_empty() {
-    assert_eq!(Some(2.5_f64).to_field(), "2.5");
-    let none: Option<f64> = None;
-    assert_eq!(none.to_field(), "");
-}
-
-#[test]
-fn date_to_field_uses_yyyymmdd() {
-    let d = date!(2025 - 03 - 14);
-    assert_eq!(d.to_field(), "20250314");
-}
-
-#[test]
-fn option_date_some_emits_yyyymmdd_none_emits_empty() {
-    assert_eq!(Some(date!(2024 - 12 - 31)).to_field(), "20241231");
-    let none: Option<Date> = None;
-    assert_eq!(none.to_field(), "");
-}
-
-#[test]
-fn encode_option_field_delegates_to_inner() {
-    let some = Some(true);
-    assert_eq!(encode_option_field(&some), "1");
-    let none: Option<bool> = None;
-    assert_eq!(encode_option_field(&none), "");
+    let contract = to_json(contracts::Contract::schema());
+    assert!(contract["properties"]["symbol"].is_object(), "derived Contract schema: {contract}");
+    // An unset strike serializes as `null`, so the property is nullable and not required.
+    assert_eq!(
+        contract["properties"]["strike"]["type"],
+        json!(["number", "null"]),
+        "Contract::strike schema"
+    );
+    assert!(
+        !contract["required"].as_array().unwrap().contains(&json!("strike")),
+        "Contract::strike is not required: {contract}"
+    );
+    // The multiplier is a nullable number too, where 5.x had a string.
+    assert_eq!(
+        contract["properties"]["multiplier"]["type"],
+        json!(["number", "null"]),
+        "Contract::multiplier schema"
+    );
+    assert!(
+        !contract["required"].as_array().unwrap().contains(&json!("multiplier")),
+        "Contract::multiplier is not required: {contract}"
+    );
 }

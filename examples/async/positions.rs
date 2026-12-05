@@ -3,7 +3,7 @@
 //!
 //! To run this example:
 //! ```bash
-//! cargo run --features async --example async_positions
+//! cargo run --example async_positions
 //! ```
 //!
 //! Make sure TWS or IB Gateway is running with API connections enabled
@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         position.position, position.contract.symbol, position.contract.exchange, position.average_cost, position.account
                     );
                 }
-                PositionUpdate::PositionEnd => {
+                PositionUpdate::End => {
                     println!("All positions received.");
                     break;
                 }

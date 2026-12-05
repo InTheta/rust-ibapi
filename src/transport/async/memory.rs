@@ -16,9 +16,13 @@ use crate::errors::Error;
 
 #[derive(Default)]
 struct Inner {
-    inbound: VecDeque<Vec<u8>>,
+    /// `None` is a queued hang-up: the read that reaches it returns EOF, as
+    /// from a peer that closed this connection.
+    inbound: VecDeque<Option<Vec<u8>>>,
     outbound: Vec<u8>,
-    closed: bool,
+    hung_up: bool,
+    /// Set by `AsyncIo::close`; unlike `hung_up`, `reopen` keeps it.
+    retired: bool,
     /// Remaining `reconnect()` calls that should fail before one succeeds.
     reconnect_failures: usize,
 }
@@ -30,10 +34,30 @@ pub(crate) struct MemoryStream {
     notify: Arc<Notify>,
 }
 
+impl Inner {
+    /// A new connection doesn't inherit the old one's hang-up: drop a queued
+    /// hang-up the old connection stopped reading just short of.
+    fn end_connection(&mut self) {
+        while matches!(self.inbound.front(), Some(None)) {
+            self.inbound.pop_front();
+        }
+    }
+}
+
 impl MemoryStream {
     /// Append a single message body to the inbound queue. Wakes any blocked reader.
     pub fn push_inbound(&self, body: Vec<u8>) {
-        self.inner.lock().unwrap().inbound.push_back(body);
+        self.inner.lock().unwrap().inbound.push_back(Some(body));
+        self.notify.notify_one();
+    }
+
+    /// Queue a hang-up after the messages already pushed: the read that reaches
+    /// it returns `Error::Io(UnexpectedEof)`, like a peer closing after its
+    /// last frame. Unlike [`hang_up`](Self::hang_up), it ends one connection:
+    /// if the reader stops right before it, a reconnect discards it, so the
+    /// next connection starts at the frame pushed after it.
+    pub fn push_hang_up(&self) {
+        self.inner.lock().unwrap().inbound.push_back(None);
         self.notify.notify_one();
     }
 
@@ -43,14 +67,20 @@ impl MemoryStream {
     }
 
     /// Signal EOF. Subsequent `read_message` calls return `Error::Io(UnexpectedEof)`,
-    /// matching `AsyncTcpSocket::read_message`'s behavior on a closed peer.
-    pub fn close(&self) {
-        self.inner.lock().unwrap().closed = true;
+    /// matching `AsyncSocket::read_message`'s behavior on a closed peer.
+    pub fn hang_up(&self) {
+        self.inner.lock().unwrap().hung_up = true;
         self.notify.notify_waiters();
     }
 
+    /// Undo a `hang_up`, so a stream broken to trigger a reconnect can serve
+    /// the replayed handshake and stay readable afterwards.
+    pub fn reopen(&self) {
+        self.inner.lock().unwrap().hung_up = false;
+    }
+
     /// Schedule the next `count` `reconnect()` calls to fail with
-    /// `Error::Simple`; subsequent calls succeed.
+    /// a connection-refused `Error::Io`; subsequent calls succeed.
     pub fn set_reconnect_failures(&self, count: usize) {
         self.inner.lock().unwrap().reconnect_failures = count;
     }
@@ -74,11 +104,14 @@ impl AsyncIo for MemoryStream {
 
             {
                 let mut inner = self.inner.lock().unwrap();
-                if let Some(body) = inner.inbound.pop_front() {
-                    return Ok(body);
+                if inner.retired {
+                    return Err(Error::Shutdown);
                 }
-                if inner.closed {
-                    return Err(Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "MemoryStream closed")));
+                match inner.inbound.pop_front() {
+                    Some(Some(body)) => return Ok(body),
+                    Some(None) => return Err(closed()),
+                    None if inner.hung_up => return Err(closed()),
+                    None => {}
                 }
             }
 
@@ -87,8 +120,19 @@ impl AsyncIo for MemoryStream {
     }
 
     async fn write_all(&self, buf: &[u8]) -> Result<(), Error> {
-        self.inner.lock().unwrap().outbound.extend_from_slice(buf);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.retired {
+            return Err(Error::Shutdown);
+        }
+        inner.outbound.extend_from_slice(buf);
         Ok(())
+    }
+
+    /// Terminal, like TCP: unlike `hang_up`, `reopen` can't undo
+    /// it. Same as the sync `MemoryStream`'s `Io::close`.
+    async fn close(&self) {
+        self.inner.lock().unwrap().retired = true;
+        self.notify.notify_waiters();
     }
 }
 
@@ -98,23 +142,35 @@ impl AsyncReconnect for MemoryStream {
         // Scope the std::sync MutexGuard so it cannot be held across a future .await.
         let should_fail = {
             let mut inner = self.inner.lock().unwrap();
+            if inner.retired {
+                return Err(Error::Shutdown);
+            }
             if inner.reconnect_failures > 0 {
                 inner.reconnect_failures -= 1;
                 true
             } else {
+                inner.end_connection();
                 false
             }
         };
         if should_fail {
-            Err(Error::Simple("simulated reconnect failure".into()))
+            Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "simulated reconnect failure",
+            )))
         } else {
             Ok(())
         }
     }
-    async fn sleep(&self, _duration: Duration) {}
+    async fn sleep(&self, _duration: Duration, _shutdown: &crate::transport::r#async::ShutdownSignal) {}
 }
 
 impl AsyncStream for MemoryStream {}
+
+/// The error `read_message` returns on a closed peer.
+fn closed() -> Error {
+    Error::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "MemoryStream closed"))
+}
 
 #[cfg(test)]
 #[path = "memory_tests.rs"]

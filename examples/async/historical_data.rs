@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use clap::{Parser, ValueEnum};
-use ibapi::market_data::historical::{BarTimestamp, HistoricalBarUpdate};
+use ibapi::market_data::historical::{BarTimestamp, HistoricalDataFrame};
 use ibapi::prelude::*;
 use time::OffsetDateTime;
 
@@ -47,6 +47,12 @@ enum AssetType {
     Futures,
 }
 
+/// `None` means TWS reported no size for the bucket — show that rather than
+/// silently printing a zero.
+fn fmt_size(size: Option<f64>) -> String {
+    size.map_or_else(|| "n/a".to_string(), |s| format!("{s:.0}"))
+}
+
 fn format_time(ts: &BarTimestamp) -> String {
     match ts {
         BarTimestamp::Date(d) => format!("{:04}-{:02}-{:02}", d.year(), d.month() as u8, d.day()),
@@ -68,15 +74,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         AssetType::Stock => Contract::stock("AAPL").build(),
         AssetType::Forex => Contract::forex("EUR", "USD").build(),
         AssetType::Futures => {
-            // front_month() picks the next-expiring month locally; resolve
-            // via contract_details for the canonical local_symbol.
+            // The contract IB treats as the front month of the ES continuous future.
             println!("Resolving front-month contract for ES...");
-            let query = Contract::futures("ES").front_month().build();
-            let details = client.contract_details(&query).await?;
-            let front = details.into_iter().next().ok_or("No front-month contract found for ES")?;
+            let front = client.front_month(&Contract::continuous_futures("ES").on_exchange("CME").build()).await?;
             println!(
                 "  Found front-month: local_symbol='{}', contract_month='{}'",
-                front.contract.local_symbol, front.contract.last_trade_date_or_contract_month
+                front.contract.local_symbol,
+                front
+                    .contract
+                    .last_trade_date_or_contract_month
+                    .as_ref()
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
             );
             front.contract
         }
@@ -84,7 +93,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Requesting historical data for {} ({:?})", contract.symbol, args.asset);
     println!(
         "  local_symbol: '{}', exchange: {}, contract_month: '{}'\n",
-        contract.local_symbol, contract.exchange, contract.last_trade_date_or_contract_month
+        contract.local_symbol,
+        contract.exchange,
+        contract
+            .last_trade_date_or_contract_month
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
     );
 
     if !args.streaming_only {
@@ -119,7 +134,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bar.high,
                 bar.low,
                 bar.close,
-                bar.volume
+                bar.volume.unwrap_or(0.0)
             );
         }
         if historical_data.bars.len() > 10 {
@@ -134,7 +149,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     bar.high,
                     bar.low,
                     bar.close,
-                    bar.volume
+                    bar.volume.unwrap_or(0.0)
                 );
             }
         }
@@ -158,7 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 bar.high,
                 bar.low,
                 bar.close,
-                bar.volume / 1000.0
+                bar.volume.unwrap_or(0.0) / 1000.0
             );
         }
 
@@ -193,11 +208,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Example 5: Get histogram data
         println!("\n=== Histogram Data ===");
-        let histogram = client.histogram_data(&contract, TradingHours::Regular, HistoricalBarSize::Day).await?;
+        let histogram = client.histogram_data(&contract, 1.days(), TradingHours::Regular).await?;
 
         println!("Histogram entries: {}", histogram.len());
         for entry in histogram.iter().take(5) {
-            println!("  Price: ${:.2}, Size: {}", entry.price, entry.size);
+            println!("  Price: ${:.2}, Size: {}", entry.price, fmt_size(entry.size));
         }
     }
 
@@ -216,15 +231,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .what_to_show(what_to_show)
         .trading_hours(TradingHours::Extended)
         .duration(1.days())
-        .stream()
+        .subscribe_with_updates()
         .await?;
 
     let mut subscription = subscription.filter_data();
     while let Some(update) = subscription.next().await {
         match update {
-            Ok(HistoricalBarUpdate::Historical(data)) => {
-                println!("Received {} initial historical bars", data.bars.len());
-                if let Some(bar) = data.bars.last() {
+            Ok(HistoricalDataFrame::Bars(bars)) => {
+                println!("Received {} initial historical bars", bars.len());
+                if let Some(bar) = bars.last() {
                     println!(
                         "  Latest: {} - O: ${:.2}, H: ${:.2}, L: ${:.2}, C: ${:.2}",
                         format_time(&bar.date),
@@ -236,20 +251,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 println!("Now streaming updates...");
             }
-            Ok(HistoricalBarUpdate::Update(bar)) => {
+            Ok(HistoricalDataFrame::Update(bar)) => {
+                // MIDPOINT (Forex) bars carry no volume; print it only when present.
+                let volume = bar.volume.map(|v| format!(", V: {v:.0}")).unwrap_or_default();
                 println!(
-                    "UPDATE: {} - O: ${:.2}, H: ${:.2}, L: ${:.2}, C: ${:.2}, V: {:.0}",
+                    "UPDATE: {} - O: ${:.2}, H: ${:.2}, L: ${:.2}, C: ${:.2}{}",
                     format_time(&bar.date),
                     bar.open,
                     bar.high,
                     bar.low,
                     bar.close,
-                    bar.volume
+                    volume
                 );
             }
-            Ok(HistoricalBarUpdate::End { start, end }) => {
-                println!("Stream ended: {} - {}", start, end);
-                break;
+            Ok(HistoricalDataFrame::End { start, end }) => {
+                println!("Requested window {} - {}; updates follow", start, end);
             }
             Err(e) => {
                 eprintln!("Stream error: {e}");

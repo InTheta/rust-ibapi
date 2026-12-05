@@ -6,18 +6,19 @@
 //! as a release-time safety net against protocol-level regressions.
 //!
 //! The tests are tolerant by design: TWS doesn't always emit per-subscription
-//! notices in the 2100-2169 range (most farm-status notices are global /
+//! notices in the 2100-2199 range (most farm-status notices are global /
 //! `request_id == -1` and currently log-only). Any observed
 //! `SubscriptionItem::Notice` is logged; tests only fail when the subscription
 //! itself misbehaves.
 
 use std::time::Duration;
 
-use ibapi::client::blocking::Client;
 use ibapi::contracts::Contract;
 use ibapi::orders::{order_builder, Action};
 use ibapi::subscriptions::SubscriptionItem;
-use ibapi_test::{rate_limit, ClientId, GATEWAY};
+use ibapi::Error;
+use ibapi_integration_sync::connect;
+use ibapi_test::ClientId;
 use serial_test::serial;
 
 const TICK_BUDGET: Duration = Duration::from_secs(15);
@@ -29,10 +30,8 @@ const TICK_BUDGET: Duration = Duration::from_secs(15);
 #[test]
 fn invalid_contract_terminates_with_error() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("DOES_NOT_EXIST_XYZ").build();
     let subscription = client.market_data(&contract).subscribe().expect("market_data subscribe failed");
 
@@ -44,6 +43,7 @@ fn invalid_contract_terminates_with_error() {
                 saw_error = true;
                 break;
             }
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 println!("notice (ignored for this test): code={} message={}", notice.code, notice.message);
             }
@@ -54,8 +54,30 @@ fn invalid_contract_terminates_with_error() {
     assert!(saw_error, "expected an Err for invalid contract");
 }
 
+/// Request ids start at 1,500,000,000 (`REQUEST_ID_FLOOR`, crate-private) so
+/// they never share a number with an order id (#789). TWS must echo an id
+/// that large on an error frame, or the error could not be routed back to the
+/// request.
+#[test]
+fn error_frame_routes_at_request_id_floor() {
+    const REQUEST_ID_FLOOR: i32 = 1_500_000_000;
+
+    let client_id = ClientId::get();
+    let client = connect(&client_id);
+
+    let contract = Contract::stock("DOES_NOT_EXIST_XYZ").build();
+    let request = client.contract_details(&contract);
+    assert!(request.request_id() >= REQUEST_ID_FLOOR, "request id {}", request.request_id());
+    let subscription = request.subscribe().expect("subscribe failed");
+
+    match subscription.next() {
+        Some(Err(Error::Notice(notice))) => assert_eq!(notice.code, 200, "{notice}"),
+        other => panic!("expected the code-200 error on the request, got {other:?}"),
+    }
+}
+
 /// Place a non-transmit outside-RTH market order. TWS commonly emits an
-/// order-channel warning in the 2100-2169 range for outside-RTH orders during
+/// order-channel warning in the 2100-2199 range for outside-RTH orders during
 /// closed market hours; this is the most reliable in-the-wild trigger for a
 /// per-subscription `SubscriptionItem::Notice`. The assertion is best-effort:
 /// IBKR session settings can suppress the warning.
@@ -63,22 +85,20 @@ fn invalid_contract_terminates_with_error() {
 #[serial(orders)]
 fn outside_rth_order_subscription_smoke() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    rate_limit();
     let contract = Contract::stock("AAPL").build();
     let order_id = client.next_order_id();
     let mut order = order_builder::market_order(Action::Buy, 1.0);
     order.outside_rth = true;
     order.transmit = false;
 
-    rate_limit();
     let subscription = client.place_order(order_id, &contract, &order).expect("place_order failed");
 
     let mut saw_notice = false;
     for item in subscription.timeout_iter(TICK_BUDGET).take(10) {
         match item {
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 println!("order notice: code={} message={}", notice.code, notice.message);
                 saw_notice = true;
@@ -106,14 +126,13 @@ fn outside_rth_order_subscription_smoke() {
 #[test]
 fn notice_stream_receives_global_notices() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
-    let stream = client.notice_stream().expect("notice_stream failed");
+    let stream = client.notice_stream();
 
-    let notice = stream.next_timeout(Duration::from_secs(15));
-    if let Some(notice) = notice {
-        println!("received global notice: code={} message={}", notice.code, notice.message);
+    let event = stream.next_timeout(Duration::from_secs(15));
+    if let Some(event) = event {
+        println!("received global notice-stream event: {event}");
     } else {
         eprintln!("no global notice within 15s — quiet session, not a failure");
     }

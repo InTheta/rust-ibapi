@@ -1,7 +1,10 @@
 use super::*;
+use crate::accounts::common::test_tables::{OptionalFilters, OptionalModelCode};
+use crate::accounts::ModelCode;
 use crate::common::test_utils::helpers::*;
 use crate::messages::IncomingMessages;
 use crate::stubs::MessageBusStub;
+use crate::subscriptions::common::{DecoderContext, RoutedItem};
 use crate::subscriptions::SubscriptionItem;
 use crate::testdata::builders::accounts::{
     account_download_end, account_summary, account_summary_end, account_update_multi, account_update_multi_end, account_value,
@@ -15,12 +18,14 @@ use crate::testdata::builders::positions::{
     cancel_positions, cancel_positions_multi, position, position_end, position_multi, position_multi_end, request_positions, request_positions_multi,
 };
 use crate::testdata::builders::ResponseProtoEncoder;
+use crate::transport::r#async::AsyncInternalSubscription;
 use crate::{server_versions, Client};
 use futures::StreamExt;
 use std::sync::Arc;
+use std::time::Duration;
 
 #[tokio::test]
-async fn test_positions() {
+async fn positions() {
     let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
         proto_response(IncomingMessages::Position, position().encode_proto()),
         proto_response(IncomingMessages::PositionEnd, position_end().encode_proto()),
@@ -38,8 +43,8 @@ async fn test_positions() {
 
     let second_update = subscription.next().await;
     assert!(
-        matches!(second_update, Some(Ok(SubscriptionItem::Data(PositionUpdate::PositionEnd)))),
-        "Expected PositionUpdate::PositionEnd, got {:?}",
+        matches!(second_update, Some(Ok(SubscriptionItem::Data(PositionUpdate::End)))),
+        "Expected PositionUpdate::End, got {:?}",
         second_update
     );
 
@@ -52,7 +57,7 @@ async fn test_positions() {
 }
 
 #[tokio::test]
-async fn test_positions_multi() {
+async fn positions_multi() {
     let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
         proto_response(IncomingMessages::PositionMulti, position_multi().encode_proto()),
         proto_response(IncomingMessages::PositionMultiEnd, position_multi_end().encode_proto()),
@@ -63,7 +68,9 @@ async fn test_positions_multi() {
     let model_code = Some(ModelCode(TEST_MODEL_CODE.to_string()));
 
     let mut subscription = client
-        .positions_multi(account.as_ref(), model_code.as_ref())
+        .positions_multi()
+        .with_filters(account.as_ref(), model_code.as_ref())
+        .subscribe()
         .await
         .expect("request positions_multi failed");
 
@@ -75,8 +82,8 @@ async fn test_positions_multi() {
 
     let second_update = subscription.next().await;
     assert!(
-        matches!(second_update, Some(Ok(SubscriptionItem::Data(PositionUpdateMulti::PositionEnd)))),
-        "Expected PositionUpdateMulti::PositionEnd"
+        matches!(second_update, Some(Ok(SubscriptionItem::Data(PositionUpdateMulti::End)))),
+        "Expected PositionUpdateMulti::End"
     );
 
     drop(subscription); // Trigger cancellation
@@ -95,17 +102,16 @@ async fn test_positions_multi() {
 }
 
 #[tokio::test]
-async fn test_account_summary() {
+async fn account_summary_works() {
     let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
         proto_response(IncomingMessages::AccountSummary, account_summary().encode_proto()),
         proto_response(IncomingMessages::AccountSummaryEnd, account_summary_end().encode_proto()),
     ]));
     let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
 
-    let group = AccountGroup("All".to_string());
     let tags = &[AccountSummaryTags::ACCOUNT_TYPE];
 
-    let mut subscription = client.account_summary(&group, tags).await.expect("request account_summary failed");
+    let mut subscription = client.account_summary("All", tags).await.expect("request account_summary failed");
 
     let first_update = subscription.next().await;
     match first_update {
@@ -140,17 +146,22 @@ async fn test_account_summary() {
 }
 
 #[tokio::test]
-async fn test_pnl() {
+async fn pnl() {
     let (client, message_bus) = create_test_client();
 
     let account = AccountId(TEST_ACCOUNT.to_string());
     let model_code = Some(ModelCode(TEST_MODEL_CODE.to_string()));
 
-    let subscription1 = client.pnl(&account, model_code.as_ref()).await.expect("request pnl failed");
+    let subscription1 = client
+        .pnl(&account)
+        .with_model_code(model_code.as_ref())
+        .subscribe()
+        .await
+        .expect("request pnl failed");
     drop(subscription1);
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-    let subscription2 = client.pnl(&account, None).await.expect("request pnl failed");
+    let subscription2 = client.pnl(&account).subscribe().await.expect("request pnl failed");
     drop(subscription2);
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
@@ -162,7 +173,7 @@ async fn test_pnl() {
 }
 
 #[tokio::test]
-async fn test_pnl_single() {
+async fn pnl_single() {
     let (client, message_bus) = create_test_client();
 
     let account = AccountId(TEST_ACCOUNT.to_string());
@@ -170,13 +181,19 @@ async fn test_pnl_single() {
     let model_code = Some(ModelCode(TEST_MODEL_CODE.to_string()));
 
     let subscription1 = client
-        .pnl_single(&account, contract_id, model_code.as_ref())
+        .pnl_single(&account, contract_id)
+        .with_model_code(model_code.as_ref())
+        .subscribe()
         .await
         .expect("request pnl_single failed");
     drop(subscription1);
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
-    let subscription2 = client.pnl_single(&account, contract_id, None).await.expect("request pnl_single failed");
+    let subscription2 = client
+        .pnl_single(&account, contract_id)
+        .subscribe()
+        .await
+        .expect("request pnl_single failed");
     drop(subscription2);
     tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
@@ -188,7 +205,7 @@ async fn test_pnl_single() {
 }
 
 #[tokio::test]
-async fn test_managed_accounts() {
+async fn managed_accounts_works() {
     let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
         IncomingMessages::ManagedAccounts,
         managed_accounts().accounts([TEST_ACCOUNT, TEST_ACCOUNT_2]).encode_proto(),
@@ -202,7 +219,7 @@ async fn test_managed_accounts() {
 }
 
 #[tokio::test]
-async fn test_managed_accounts_retry() {
+async fn managed_accounts_retry() {
     let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
         IncomingMessages::ManagedAccounts,
         managed_accounts().accounts([TEST_ACCOUNT, TEST_ACCOUNT_2]).encode_proto(),
@@ -216,7 +233,7 @@ async fn test_managed_accounts_retry() {
 }
 
 #[tokio::test]
-async fn test_server_time() {
+async fn server_time() {
     use time::macros::datetime;
 
     let expected_datetime = datetime!(2023-03-15 14:20:00 UTC);
@@ -236,7 +253,7 @@ async fn test_server_time() {
 }
 
 #[tokio::test]
-async fn test_family_codes() {
+async fn family_codes_works() {
     use crate::accounts::FamilyCode;
 
     // Scenario 1: Success with multiple codes
@@ -253,14 +270,14 @@ async fn test_family_codes() {
     assert_eq!(
         codes[0],
         FamilyCode {
-            account_id: "ACC1".to_string(),
+            account: "ACC1".to_string(),
             family_code: "FC1".to_string()
         }
     );
     assert_eq!(
         codes[1],
         FamilyCode {
-            account_id: "ACC2".to_string(),
+            account: "ACC2".to_string(),
             family_code: "FC2".to_string()
         }
     );
@@ -289,7 +306,7 @@ async fn test_family_codes() {
 }
 
 #[tokio::test]
-async fn test_account_updates() {
+async fn account_updates() {
     use crate::accounts::AccountUpdate;
 
     let account_name = AccountId(TEST_ACCOUNT.to_string());
@@ -327,7 +344,7 @@ async fn test_account_updates() {
 }
 
 #[tokio::test]
-async fn test_account_updates_multi() {
+async fn account_updates_multi() {
     let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
         proto_response(
             IncomingMessages::AccountUpdateMulti,
@@ -351,7 +368,9 @@ async fn test_account_updates_multi() {
 
     let account = Some(AccountId(TEST_ACCOUNT.to_string()));
     let mut subscription = client
-        .account_updates_multi(account.as_ref(), None)
+        .account_updates_multi(LedgerOnly::Yes)
+        .with_filters(account.as_ref(), None)
+        .subscribe()
         .await
         .expect("request account_updates_multi failed");
 
@@ -393,47 +412,14 @@ async fn test_account_updates_multi() {
 // Additional comprehensive tests
 
 #[tokio::test]
-async fn test_server_version_errors() {
-    use super::common::test_tables::VERSION_TEST_CASES;
-
-    let account = AccountId(TEST_ACCOUNT.to_string());
-    let group = AccountGroup("All".to_string());
-
-    for test_case in VERSION_TEST_CASES {
-        let (client, _) = create_test_client_with_version(test_case.required_version - 1);
-
-        let result = match test_case.function_name {
-            "PnL" => client.pnl(&account, None).await.map(|_| ()),
-            "PnL Single" => client.pnl_single(&account, ContractId(1001), None).await.map(|_| ()),
-            "Account Summary" => client.account_summary(&group, &[AccountSummaryTags::ACCOUNT_TYPE]).await.map(|_| ()),
-            "Positions Multi" => client.positions_multi(Some(&account), None).await.map(|_| ()),
-            "Account Updates Multi" => client.account_updates_multi(Some(&account), None).await.map(|_| ()),
-            "Family Codes" => client.family_codes().await.map(|_| ()),
-            "Positions" => client.positions().await.map(|_| ()),
-            _ => panic!("Unknown function: {}", test_case.function_name),
-        };
-
-        assert!(result.is_err(), "Expected version error for {}", test_case.function_name);
-        if let Err(error) = result {
-            assert!(
-                matches!(error, Error::ServerVersion(_, _, _)),
-                "Expected ServerVersion error for {}, got: {:?}",
-                test_case.function_name,
-                error
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_concurrent_subscriptions() {
+async fn concurrent_subscriptions() {
     let (client, message_bus) = create_test_client();
 
     let account1 = AccountId("ACCOUNT1".to_string());
     let account2 = AccountId("ACCOUNT2".to_string());
 
-    let sub1_future = client.pnl(&account1, None);
-    let sub2_future = client.pnl(&account2, None);
+    let sub1_future = client.pnl(&account1).subscribe();
+    let sub2_future = client.pnl(&account2).subscribe();
     let sub3_future = client.positions();
 
     let (sub1, sub2, sub3) = tokio::join!(sub1_future, sub2_future, sub3_future);
@@ -455,14 +441,12 @@ async fn test_concurrent_subscriptions() {
 }
 
 #[tokio::test]
-async fn test_account_summary_multiple_tags() {
+async fn account_summary_multiple_tags() {
     use super::common::test_tables::account_summary_tag_test_cases;
 
     let test_cases = account_summary_tag_test_cases();
 
     for test_case in test_cases {
-        let group = AccountGroup(test_case.group.clone());
-
         if test_case.expect_responses {
             let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
                 proto_response(IncomingMessages::AccountSummary, account_summary().encode_proto()),
@@ -471,7 +455,7 @@ async fn test_account_summary_multiple_tags() {
             let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
 
             let mut subscription = client
-                .account_summary(&group, &test_case.tags)
+                .account_summary(test_case.group.clone(), &test_case.tags)
                 .await
                 .unwrap_or_else(|_| panic!("account_summary failed for {}", test_case.description));
 
@@ -509,6 +493,7 @@ async fn test_account_summary_multiple_tags() {
             }
         } else {
             let (client, _) = create_test_client();
+            let group = AccountGroup(test_case.group.clone());
 
             let result = client.account_summary(&group, &test_case.tags).await;
             assert!(result.is_ok(), "account_summary should succeed for {}", test_case.description);
@@ -517,7 +502,170 @@ async fn test_account_summary_multiple_tags() {
 }
 
 #[tokio::test]
-async fn test_soft_dollar_tiers() {
+async fn pnl_comprehensive() {
+    use super::common::test_tables::pnl_parameter_test_cases;
+
+    let test_cases = pnl_parameter_test_cases();
+    let (client, message_bus) = create_test_client();
+    let account = AccountId(TEST_ACCOUNT.to_string());
+    let mut subscriptions = Vec::new();
+
+    // Create all subscriptions
+    for test_case in &test_cases {
+        let model_code = test_case.model_code.as_ref().map(|s| ModelCode(s.clone()));
+        let sub = client
+            .pnl(&account)
+            .with_model_code(model_code.as_ref())
+            .subscribe()
+            .await
+            .unwrap_or_else(|_| panic!("PnL request failed for {}", test_case.description));
+        subscriptions.push(sub);
+    }
+
+    // Drop subscriptions to trigger cancellation messages
+    drop(subscriptions);
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+    let count = request_message_count(&message_bus);
+    assert_eq!(count, test_cases.len() * 2, "subscribe + cancel for each case");
+}
+
+#[tokio::test]
+async fn pnl_single_edge_cases() {
+    use super::common::test_tables::contract_id_test_cases;
+
+    let test_cases = contract_id_test_cases();
+    let (client, message_bus) = create_test_client();
+    let account = AccountId(TEST_ACCOUNT.to_string());
+    let mut subscriptions = Vec::new();
+
+    // Create all subscriptions
+    for test_case in &test_cases {
+        let sub = client
+            .pnl_single(&account, test_case.contract_id)
+            .subscribe()
+            .await
+            .unwrap_or_else(|_| panic!("PnL single failed for {}", test_case.description));
+        subscriptions.push(sub);
+    }
+
+    // Drop all subscriptions to trigger cancellation
+    drop(subscriptions);
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+    let count = request_message_count(&message_bus);
+    assert_eq!(count, test_cases.len() * 2, "subscribe + cancel for each case");
+}
+
+#[tokio::test]
+async fn positions_multi_parameter_combinations() {
+    use super::common::test_tables::positions_multi_parameter_test_cases;
+
+    let test_cases = positions_multi_parameter_test_cases();
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(IncomingMessages::PositionMulti, position_multi().encode_proto()),
+        proto_response(IncomingMessages::PositionMultiEnd, position_multi_end().encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+    let mut subscriptions = Vec::new();
+
+    // Create all subscriptions
+    for test_case in &test_cases {
+        let account = test_case.account.as_ref().map(|s| AccountId(s.clone()));
+        let model_code = test_case.model_code.as_ref().map(|s| ModelCode(s.clone()));
+
+        let sub = client
+            .positions_multi()
+            .with_filters(account.as_ref(), model_code.as_ref())
+            .subscribe()
+            .await
+            .unwrap_or_else(|_| panic!("positions_multi failed for {}", test_case.description));
+        subscriptions.push(sub);
+    }
+
+    // Drop subscriptions to trigger cancellation messages
+    drop(subscriptions);
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+    let count = request_message_count(&message_bus);
+    assert_eq!(count, test_cases.len() * 2, "subscribe + cancel for each case");
+}
+
+#[tokio::test]
+async fn subscription_lifecycle() {
+    use super::common::test_tables::{subscription_lifecycle_test_cases, SubscriptionType};
+
+    let test_cases = subscription_lifecycle_test_cases();
+    let (client, message_bus) = create_test_client();
+
+    // Test each subscription type individually to avoid lifetime issues
+    for test_case in &test_cases {
+        match &test_case.subscription_type {
+            SubscriptionType::PnL { account, model_code } => {
+                let account_id = AccountId(account.clone());
+                let model = model_code.as_ref().map(|s| ModelCode(s.clone()));
+                let sub = client
+                    .pnl(&account_id)
+                    .with_model_code(model.as_ref())
+                    .subscribe()
+                    .await
+                    .unwrap_or_else(|_| panic!("PnL subscription failed for {}", test_case.description));
+                drop(sub);
+            }
+            SubscriptionType::Positions => {
+                let sub = client
+                    .positions()
+                    .await
+                    .unwrap_or_else(|_| panic!("Positions subscription failed for {}", test_case.description));
+                drop(sub);
+            }
+            SubscriptionType::AccountSummary { group, tags } => {
+                let group_id = AccountGroup(group.clone());
+                let tag_refs: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
+                let sub = client
+                    .account_summary(&group_id, &tag_refs)
+                    .await
+                    .unwrap_or_else(|_| panic!("Account Summary subscription failed for {}", test_case.description));
+                drop(sub);
+            }
+            SubscriptionType::PositionsMulti { account, model_code } => {
+                let account_id = account.as_ref().map(|s| AccountId(s.clone()));
+                let model = model_code.as_ref().map(|s| ModelCode(s.clone()));
+                let sub = client
+                    .positions_multi()
+                    .with_filters(account_id.as_ref(), model.as_ref())
+                    .subscribe()
+                    .await
+                    .unwrap_or_else(|_| panic!("Positions Multi subscription failed for {}", test_case.description));
+                drop(sub);
+            }
+            SubscriptionType::PnLSingle {
+                account,
+                contract_id,
+                model_code,
+            } => {
+                let account_id = AccountId(account.clone());
+                let contract = ContractId(*contract_id);
+                let model = model_code.as_ref().map(|s| ModelCode(s.clone()));
+                let sub = client
+                    .pnl_single(&account_id, contract)
+                    .with_model_code(model.as_ref())
+                    .subscribe()
+                    .await
+                    .unwrap_or_else(|_| panic!("PnL Single subscription failed for {}", test_case.description));
+                drop(sub);
+            }
+        }
+    }
+
+    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+
+    let count = request_message_count(&message_bus);
+    assert_eq!(count, test_cases.len() * 2, "subscribe + cancel for each case");
+}
+
+#[tokio::test]
+async fn soft_dollar_tiers_works() {
     let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
         IncomingMessages::SoftDollarTier,
         soft_dollar_tiers()
@@ -536,15 +684,7 @@ async fn test_soft_dollar_tiers() {
 }
 
 #[tokio::test]
-async fn test_soft_dollar_tiers_version_error() {
-    let (client, message_bus) = create_test_client_with_version(server_versions::SOFT_DOLLAR_TIER - 1);
-    let result = client.soft_dollar_tiers().await;
-    assert!(matches!(result, Err(Error::ServerVersion(_, _, _))), "got {result:?}");
-    assert_eq!(request_message_count(&message_bus), 0);
-}
-
-#[tokio::test]
-async fn test_user_info() {
+async fn user_info_works() {
     let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
         IncomingMessages::UserInfo,
         user_info().request_id(TEST_REQ_ID_FIRST).white_branding_id("brand-xyz").encode_proto(),
@@ -558,15 +698,7 @@ async fn test_user_info() {
 }
 
 #[tokio::test]
-async fn test_user_info_version_error() {
-    let (client, message_bus) = create_test_client_with_version(server_versions::USER_INFO - 1);
-    let result = client.user_info().await;
-    assert!(matches!(result, Err(Error::ServerVersion(_, _, _))), "got {result:?}");
-    assert_eq!(request_message_count(&message_bus), 0);
-}
-
-#[tokio::test]
-async fn test_request_fa() {
+async fn fa_config() {
     use crate::accounts::FaDataType;
 
     let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
@@ -574,7 +706,7 @@ async fn test_request_fa() {
         receive_fa().fa_data_type(1).xml("<groups/>").encode_proto(),
     )]);
 
-    let cfg = client.request_fa(FaDataType::Groups).await.expect("request_fa failed");
+    let cfg = client.fa_config(FaDataType::Groups).await.expect("fa_config failed");
     assert_eq!(cfg.fa_data_type, FaDataType::Groups);
     assert_eq!(cfg.xml, "<groups/>");
     assert_eq!(request_message_count(&message_bus), 1);
@@ -582,7 +714,33 @@ async fn test_request_fa() {
 }
 
 #[tokio::test]
-async fn test_replace_fa() {
+async fn fa_config_skips_another_datasets_frame() {
+    use crate::accounts::FaDataType;
+
+    // A concurrent fa_config(AccountAliases) was answered first; every
+    // live fa_config receives that frame too.
+    let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![
+        proto_response(
+            IncomingMessages::ReceiveFA,
+            receive_fa()
+                .fa_data_type(FaDataType::AccountAliases as i32)
+                .xml("<aliases/>")
+                .encode_proto(),
+        ),
+        proto_response(
+            IncomingMessages::ReceiveFA,
+            receive_fa().fa_data_type(FaDataType::Groups as i32).xml("<groups/>").encode_proto(),
+        ),
+    ]);
+
+    let cfg = client.fa_config(FaDataType::Groups).await.expect("fa_config failed");
+    assert_eq!(cfg.fa_data_type, FaDataType::Groups);
+    assert_eq!(cfg.xml, "<groups/>");
+    assert_eq!(request_message_count(&message_bus), 1);
+}
+
+#[tokio::test]
+async fn replace_fa() {
     use crate::accounts::FaDataType;
 
     let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
@@ -607,17 +765,7 @@ async fn test_replace_fa() {
 }
 
 #[tokio::test]
-async fn test_replace_fa_version_error() {
-    use crate::accounts::FaDataType;
-
-    let (client, message_bus) = create_test_client_with_version(server_versions::REPLACE_FA_END - 1);
-    let result = client.replace_fa(FaDataType::Groups, "<x/>").await;
-    assert!(matches!(result, Err(Error::ServerVersion(_, _, _))), "got {result:?}");
-    assert_eq!(request_message_count(&message_bus), 0);
-}
-
-#[tokio::test]
-async fn test_set_server_log_level() {
+async fn set_server_log_level() {
     use crate::accounts::ServerLogLevel;
 
     let (client, message_bus) = create_test_client();
@@ -630,7 +778,7 @@ async fn test_set_server_log_level() {
 }
 
 #[tokio::test]
-async fn test_verify_request() {
+async fn verify_request_works() {
     let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
         IncomingMessages::VerifyMessageApi,
         verify_message_api().api_data("challenge-payload").encode_proto(),
@@ -643,15 +791,7 @@ async fn test_verify_request() {
 }
 
 #[tokio::test]
-async fn test_verify_request_version_error() {
-    let (client, message_bus) = create_test_client_with_version(server_versions::LINKING - 1);
-    let result = client.verify_request("MyApp", "1.0").await;
-    assert!(matches!(result, Err(Error::ServerVersion(_, _, _))), "got {result:?}");
-    assert_eq!(request_message_count(&message_bus), 0);
-}
-
-#[tokio::test]
-async fn test_verify_message() {
+async fn verify_message() {
     let (client, message_bus) = create_test_client_with_ordered_proto_responses(vec![proto_response(
         IncomingMessages::VerifyCompleted,
         verify_completed().successful(true).error_text("").encode_proto(),
@@ -664,10 +804,176 @@ async fn test_verify_message() {
     assert_request(&message_bus, 0, &verify_message_request().api_data("signed"));
 }
 
+fn summary_frame(tag: &str, value: &str, currency: &str) -> RoutedItem {
+    RoutedItem::Response(proto_response(
+        IncomingMessages::AccountSummary,
+        account_summary().tag(tag).value(value).currency(currency).encode_proto(),
+    ))
+}
+
+fn end_frame() -> RoutedItem {
+    RoutedItem::Response(proto_response(IncomingMessages::AccountSummaryEnd, account_summary_end().encode_proto()))
+}
+
+fn snapshots_over_open_channel(quiet: Duration) -> (AccountSummarySnapshots, tokio::sync::broadcast::Sender<RoutedItem>) {
+    let message_bus = Arc::new(MessageBusStub::default());
+    let (tx, rx) = tokio::sync::broadcast::channel::<RoutedItem>(16);
+    let subscription = Subscription::new_from_internal(
+        AsyncInternalSubscription::new(rx),
+        message_bus,
+        Some(TEST_REQ_ID_FIRST),
+        None,
+        DecoderContext::default(),
+    );
+
+    let snapshots = AccountSummarySnapshots {
+        subscription,
+        builder: SnapshotBuilder::default(),
+        quiet,
+    };
+
+    (snapshots, tx)
+}
+
+fn values(snapshot: &AccountSummarySnapshot) -> Vec<(&str, &str, &str)> {
+    snapshot
+        .iter()
+        .map(|row| (row.tag.as_str(), row.currency.as_str(), row.value.as_str()))
+        .collect()
+}
+
 #[tokio::test]
-async fn test_verify_message_version_error() {
-    let (client, message_bus) = create_test_client_with_version(server_versions::LINKING - 1);
-    let result = client.verify_message("data").await;
-    assert!(matches!(result, Err(Error::ServerVersion(_, _, _))), "got {result:?}");
-    assert_eq!(request_message_count(&message_bus), 0);
+async fn account_summary_snapshots_emit_at_end_then_after_quiet_period() {
+    let (mut snapshots, tx) = snapshots_over_open_channel(Duration::from_millis(50));
+
+    tx.send(summary_frame("NetLiquidation", "100.0", "USD")).unwrap();
+    tx.send(summary_frame("BuyingPower", "400.0", "USD")).unwrap();
+    tx.send(end_frame()).unwrap();
+    let initial = snapshots.next().await.unwrap().unwrap();
+
+    tx.send(summary_frame("NetLiquidation", "101.5", "USD")).unwrap();
+    let refreshed = snapshots.next().await.unwrap().unwrap();
+    let still_open = tokio::time::timeout(Duration::from_millis(300), snapshots.next()).await;
+
+    assert_eq!(
+        values(&initial),
+        vec![("BuyingPower", "USD", "400.0"), ("NetLiquidation", "USD", "100.0")]
+    );
+    assert_eq!(
+        values(&refreshed),
+        vec![("BuyingPower", "USD", "400.0"), ("NetLiquidation", "USD", "101.5")]
+    );
+    assert!(still_open.is_err());
+}
+
+#[tokio::test]
+async fn account_summary_snapshots_wait_for_end_on_slow_initial_rows_and_skip_end_without_changes() {
+    let (mut snapshots, tx) = snapshots_over_open_channel(Duration::from_millis(50));
+
+    tx.send(summary_frame("NetLiquidation", "100.0", "USD")).unwrap();
+    let before_end = tokio::time::timeout(Duration::from_millis(150), snapshots.next()).await;
+    tx.send(summary_frame("BuyingPower", "400.0", "USD")).unwrap();
+    tx.send(end_frame()).unwrap();
+    let first = snapshots.next().await.unwrap().unwrap();
+
+    tx.send(end_frame()).unwrap();
+    tx.send(summary_frame("NetLiquidation", "100.0", "USD")).unwrap();
+    let repeated = tokio::time::timeout(Duration::from_millis(300), snapshots.next()).await;
+
+    assert!(before_end.is_err(), "no snapshot before the initial End");
+    assert_eq!(values(&first), vec![("BuyingPower", "USD", "400.0"), ("NetLiquidation", "USD", "100.0")]);
+    assert!(repeated.is_err());
+}
+
+#[tokio::test]
+async fn account_summary_snapshots_return_pending_rows_when_subscription_ends() {
+    let (mut snapshots, tx) = snapshots_over_open_channel(Duration::from_secs(60));
+
+    tx.send(summary_frame("NetLiquidation", "100.0", "USD")).unwrap();
+    drop(tx);
+    let last = snapshots.next().await.unwrap().unwrap();
+    let after = snapshots.next().await;
+
+    assert_eq!(values(&last), vec![("NetLiquidation", "USD", "100.0")]);
+    assert!(after.is_none());
+}
+
+#[tokio::test]
+async fn client_account_summary_snapshots_sends_request_and_yields_snapshot_at_end() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::AccountSummary,
+            account_summary().tag("NetLiquidation").value("100.0").currency("USD").encode_proto(),
+        ),
+        proto_response(IncomingMessages::AccountSummaryEnd, account_summary_end().encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+    let group = AccountGroup("All".to_string());
+    let tags = &[AccountSummaryTags::NET_LIQUIDATION];
+
+    let mut snapshots = client
+        .account_summary_snapshots(&group, tags, Duration::from_secs(1))
+        .await
+        .expect("request account_summary_snapshots failed");
+    let snapshot = snapshots.next().await.unwrap().unwrap();
+    drop(snapshots);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(values(&snapshot), vec![("NetLiquidation", "USD", "100.0")]);
+    assert_eq!(request_message_count(&message_bus), 2);
+    assert_request(
+        &message_bus,
+        0,
+        &request_account_summary()
+            .request_id(TEST_REQ_ID_FIRST)
+            .group("All")
+            .tags([AccountSummaryTags::NET_LIQUIDATION]),
+    );
+    assert_request(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST));
+}
+
+#[tokio::test]
+async fn account_summary_snapshots_cancel_sends_cancel_and_ends() {
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![
+        proto_response(
+            IncomingMessages::AccountSummary,
+            account_summary().tag("NetLiquidation").value("100.0").currency("USD").encode_proto(),
+        ),
+        proto_response(IncomingMessages::AccountSummaryEnd, account_summary_end().encode_proto()),
+    ]));
+    let client = Client::stubbed(message_bus.clone(), server_versions::SIZE_RULES);
+    let group = AccountGroup("All".to_string());
+
+    let mut snapshots = client
+        .account_summary_snapshots(&group, &[AccountSummaryTags::NET_LIQUIDATION], Duration::from_secs(1))
+        .await
+        .expect("request account_summary_snapshots failed");
+    snapshots.next().await.unwrap().unwrap();
+    snapshots.cancel().await;
+
+    assert!(matches!(snapshots.next().await, Some(Err(Error::Cancelled))));
+    assert!(snapshots.next().await.is_none());
+    assert_eq!(request_message_count(&message_bus), 2);
+    assert_request(&message_bus, 1, &cancel_account_summary().request_id(TEST_REQ_ID_FIRST));
+}
+
+/// A positions request answered only by a request-less 2151 (#1323): the
+/// `filter_data()` loop ends with `Err(Error::Notice)` instead of waiting forever.
+#[tokio::test]
+async fn positions_unavailable_ends_filter_data() {
+    use crate::messages::POSITIONS_UNAVAILABLE_CODE;
+    use crate::subscriptions::SubscriptionItemStreamExt;
+    use prost::Message;
+
+    let message_bus = Arc::new(MessageBusStub::with_ordered_responses(vec![proto_response(
+        IncomingMessages::Error,
+        error_envelope(Some(-1), Some(POSITIONS_UNAVAILABLE_CODE), "Positions info is not available yet.").encode_to_vec(),
+    )]));
+    let client = Client::stubbed(message_bus, server_versions::PROTOBUF_REST_MESSAGES_3);
+
+    let items: Vec<_> = client.positions().await.expect("request positions failed").filter_data().collect().await;
+    match items.as_slice() {
+        [Err(crate::Error::Notice(notice))] => assert_eq!(notice.code, POSITIONS_UNAVAILABLE_CODE),
+        other => panic!("expected one Err(Notice(2151)), got {other:?}"),
+    }
 }

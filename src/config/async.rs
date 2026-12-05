@@ -1,7 +1,7 @@
 //! Asynchronous implementation of configuration retrieval.
 
 use crate::{
-    common::request_helpers,
+    common::request_helpers::{self, expect_proto},
     protocol::{check_version, Features},
     Client, Error,
 };
@@ -15,6 +15,9 @@ impl Client {
     ///
     /// This is a read-only snapshot; fields the gateway does not report are
     /// left as `None`.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::ClientBuilder::one_shot_timeout).
     ///
     /// # Examples
     ///
@@ -31,10 +34,7 @@ impl Client {
     pub async fn config(&self) -> Result<Config, Error> {
         check_version(self.server_version(), Features::CONFIG)?;
 
-        request_helpers::one_shot_request_with_retry(self, encoders::encode_request_config, decoders::decode_config_message, || {
-            Err(Error::UnexpectedEndOfStream)
-        })
-        .await
+        request_helpers::one_shot_by_request_id(self, encoders::encode_request_config, expect_proto(decoders::decode_config_proto)).await
     }
 
     /// Begins a fluent [`UpdateConfigBuilder`] to edit the TWS/Gateway

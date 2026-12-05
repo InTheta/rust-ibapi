@@ -5,11 +5,12 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --features sync --example market_data
+//! cargo run --no-default-features --features sync --example market_data
 //! ```
 
 use ibapi::client::blocking::Client;
 use ibapi::prelude::*;
+use std::time::Duration;
 
 fn main() {
     env_logger::init();
@@ -48,7 +49,7 @@ fn example_streaming_with_tick_types(client: &Client, contract: &Contract) {
     // https://www.interactivebrokers.com/campus/ibkr-api-page/twsapi-doc/#available-tick-types
     let subscription = client
         .market_data(contract)
-        .generic_ticks(&["233", "236", "293"]) // RTVolume, Shortable, Trade Count
+        .generic_ticks([GenericTick::RT_VOLUME, GenericTick::SHORTABLE, GenericTick::TRADE_COUNT])
         .subscribe()
         .expect("Failed to subscribe to market data");
 
@@ -98,30 +99,12 @@ fn example_streaming_with_tick_types(client: &Client, contract: &Contract) {
 fn example_snapshot(client: &Client, contract: &Contract) {
     println!("Example 2: One-time snapshot\n");
 
-    let snapshot_subscription = client.market_data(contract).snapshot().subscribe().expect("Failed to request snapshot");
-
-    for tick in snapshot_subscription.iter_data() {
-        let tick = match tick {
-            Ok(tick) => tick,
-            Err(e) => {
-                eprintln!("error: {e}");
-                break;
-            }
-        };
-        match tick {
-            TickTypes::Price(price) => {
-                println!("Snapshot Price - Type: {:?}, Value: ${:.2}", price.tick_type, price.price);
-            }
-            TickTypes::Size(size) => {
-                println!("Snapshot Size - Type: {:?}, Value: {:.0}", size.tick_type, size.size);
-            }
-            TickTypes::SnapshotEnd => {
-                println!("\nSnapshot completed!");
-                break;
-            }
-            _ => {}
-        }
-    }
+    let ticks = client
+        .market_data(contract)
+        .fetch_snapshot(Duration::from_secs(15))
+        .expect("Failed to request snapshot");
+    let quote = Quote::from_ticks(&ticks);
+    println!("Snapshot ({} ticks): {quote:#?}", ticks.len());
 }
 
 fn example_builder_chaining(client: &Client, contract: &Contract) {
@@ -132,7 +115,11 @@ fn example_builder_chaining(client: &Client, contract: &Contract) {
     // Later method calls override earlier ones for the same setting.
     let subscription = client
         .market_data(contract)
-        .generic_ticks(&["100", "101", "104"]) // Option Volume, Open Interest, Historical Vol
+        .generic_ticks([
+            GenericTick::OPTION_VOLUME,
+            GenericTick::OPTION_OPEN_INTEREST,
+            GenericTick::OPTION_HISTORICAL_VOLATILITY,
+        ])
         .snapshot() // Initially set to snapshot mode
         .streaming() // Override to streaming mode (this takes precedence)
         .subscribe()
@@ -171,7 +158,7 @@ fn example_observe_notices(client: &Client, contract: &Contract) {
 
     let subscription = client
         .market_data(contract)
-        .generic_ticks(&["233"])
+        .generic_ticks([GenericTick::RT_VOLUME])
         .subscribe()
         .expect("Failed to subscribe to market data");
 
@@ -179,8 +166,9 @@ fn example_observe_notices(client: &Client, contract: &Contract) {
         match event {
             Ok(SubscriptionItem::Data(_)) => println!("data tick"),
             // Common codes: 2104 (Market data farm OK), 2107 (HMDS data farm
-            // is inactive), 2108 (data farm connection broken).
+            // is inactive), 2108 (market data farm inactive).
             Ok(SubscriptionItem::Notice(n)) => println!("notice [{}] {}", n.code, n.message),
+            Ok(SubscriptionItem::Gap(gap)) => println!("ticks missing: {gap}"),
             Err(e) => {
                 eprintln!("subscription terminated: {e}");
                 break;

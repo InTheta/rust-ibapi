@@ -1,20 +1,19 @@
 use std::time::Duration;
 
 use ibapi::client::blocking::Client;
-use ibapi::contracts::Contract;
+use ibapi::contracts::{Contract, SecurityType};
 use ibapi::orders::conditions::{
     ExecutionCondition, MarginCondition, PercentChangeCondition, PriceCondition, TimeCondition, TriggerMethod, VolumeCondition,
 };
-use ibapi::orders::{Action, Order, OrderCondition, PlaceOrder};
+use ibapi::orders::{Action, Order, OrderCondition, OrderType, PlaceOrder};
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Error;
-use ibapi_test::{condition_time_today, rate_limit, ClientId, AAPL_CON_ID, GATEWAY, SPY_CON_ID, TSLA_CON_ID};
+use ibapi_test::{condition_time_today, ClientId, AAPL_CON_ID, SPY_CON_ID, TSLA_CON_ID};
 use serial_test::serial;
 
 fn connect() -> (Client, ClientId) {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect(GATEWAY, client_id.id()).expect("connection failed");
+    let client = ibapi_integration_sync::connect(&client_id);
     (client, client_id)
 }
 
@@ -22,7 +21,6 @@ fn connect() -> (Client, ClientId) {
 /// non-fatal warning, or a non-rejection Notice), then cancels. Hard rejections
 /// (TWS code 201) fail the test.
 fn submit_and_cleanup(client: &Client, contract: &Contract, order: &Order) {
-    rate_limit();
     let order_id = client.next_order_id();
     let subscription = client.place_order(order_id, contract, order).expect("place_order failed");
 
@@ -33,6 +31,7 @@ fn submit_and_cleanup(client: &Client, contract: &Contract, order: &Order) {
                 acknowledged = true;
                 break;
             }
+            Ok(SubscriptionItem::Gap(gap)) => panic!("unexpected gap: {gap}"),
             Ok(SubscriptionItem::Notice(notice)) => {
                 if notice.message.contains("rejected") {
                     panic!("TWS rejected conditional order: {}", notice.message);
@@ -54,8 +53,7 @@ fn submit_and_cleanup(client: &Client, contract: &Contract, order: &Order) {
     }
     assert!(acknowledged, "no acknowledgement from TWS within timeout");
 
-    rate_limit();
-    let _ = client.cancel_order(order_id, "");
+    let _ = client.cancel_order(order_id);
 }
 
 // Use a far-from-market limit so the order never fills even if a condition
@@ -68,7 +66,7 @@ fn conditional_limit_order(action: Action, quantity: f64, conditions: Vec<OrderC
     Order {
         action,
         total_quantity: quantity,
-        order_type: "LMT".to_string(),
+        order_type: Some(OrderType::Limit),
         limit_price: Some(limit_price),
         conditions,
         ..Default::default()
@@ -93,7 +91,7 @@ fn price_condition() {
 #[serial(orders)]
 fn time_condition() {
     let (client, _client_id) = connect();
-    let condition = TimeCondition::builder().greater_than(condition_time_today(14, 30)).build();
+    let condition = TimeCondition::builder().greater_than(condition_time_today(19, 30)).build();
 
     let contract = Contract::stock("AAPL").build();
     let mut order = conditional_limit_order(Action::Buy, 10.0, vec![OrderCondition::Time(condition)]);
@@ -117,7 +115,7 @@ fn margin_condition() {
 #[serial(orders)]
 fn execution_condition() {
     let (client, _client_id) = connect();
-    let condition = ExecutionCondition::builder("MSFT", "STK", "SMART").build();
+    let condition = ExecutionCondition::builder("MSFT", SecurityType::Stock, "SMART").build();
 
     let contract = Contract::stock("AAPL").build();
     let order = conditional_limit_order(Action::Buy, 10.0, vec![OrderCondition::Execution(condition)]);
@@ -156,7 +154,7 @@ fn multiple_conditions_with_and() {
         .conjunction(true)
         .build();
     let time = TimeCondition::builder()
-        .greater_than(condition_time_today(15, 0))
+        .greater_than(condition_time_today(20, 0))
         .conjunction(true)
         .build();
 

@@ -1,27 +1,26 @@
 //! Builders for orders-domain response and request messages.
 
-use super::{RequestEncoder, ResponseEncoder, ResponseProtoEncoder};
+use super::{RequestEncoder, ResponseProtoEncoder};
 use crate::common::test_utils::helpers::constants::{TEST_ACCOUNT, TEST_REQ_ID_FIRST};
 use crate::contracts::Contract;
 use crate::messages::OutgoingMessages;
-use crate::orders::{ExecutionFilter, ExerciseAction, Order, OrderStatusKind};
+use crate::orders::common::{encode_execution_filter, encode_order};
+use crate::orders::{ExecutionFilter, ExerciseAction, Order, OrderCancel, OrderStatusKind};
 use crate::proto;
-use crate::proto::encoders::{
-    encode_contract, encode_contract_with_order, encode_execution_filter, encode_order, encode_order_cancel, some_bool, some_str,
-};
+use crate::proto::encoders::{encode_contract, encode_contract_with_order, some_bool, some_str};
+use crate::ToField;
 
 const TEST_PERM_ID: i64 = 1376327563;
 const TEST_EXEC_ID: &str = "00025b46.63f8f39c.01.01";
-const TEST_TIME: &str = "20230224  12:04:56";
+/// `Execution.time` as the gateway renders it under its default (instrument timezone)
+/// setting; captured live 2026-11-11, server 226.
+const TEST_TIME: &str = "20261110 20:17:28 US/Central";
 
 // =============================================================================
 // Response builders
 // =============================================================================
 
 // --- OrderStatus (msg 3) ---
-//
-// Server version >= MARKET_CAP_PRICE (131): version field is dropped, market_cap_price emitted.
-// Tests run with SIZE_RULES (164), so we always emit the post-MARKET_CAP_PRICE shape.
 
 #[derive(Clone, Debug)]
 pub struct OrderStatusResponse {
@@ -95,29 +94,6 @@ impl OrderStatusResponse {
     }
 }
 
-fn opt_double_str(v: Option<f64>) -> String {
-    v.map(|x| x.to_string()).unwrap_or_default()
-}
-
-impl ResponseEncoder for OrderStatusResponse {
-    fn fields(&self) -> Vec<String> {
-        vec![
-            "3".to_string(),
-            self.order_id.to_string(),
-            self.status.to_string(),
-            self.filled.to_string(),
-            self.remaining.to_string(),
-            opt_double_str(self.average_fill_price),
-            self.perm_id.to_string(),
-            self.parent_id.to_string(),
-            opt_double_str(self.last_fill_price),
-            self.client_id.to_string(),
-            self.why_held.clone(),
-            opt_double_str(self.market_cap_price),
-        ]
-    }
-}
-
 impl ResponseProtoEncoder for OrderStatusResponse {
     type Proto = proto::OrderStatus;
 
@@ -138,23 +114,23 @@ impl ResponseProtoEncoder for OrderStatusResponse {
     }
 }
 
-// --- CommissionReport (msg 59) ---
+// --- CommissionAndFeesReport (msg 59) ---
 
 #[derive(Clone, Debug)]
-pub struct CommissionReportResponse {
+pub struct CommissionAndFeesReportResponse {
     pub execution_id: String,
-    pub commission: f64,
+    pub commission_and_fees: f64,
     pub currency: String,
     pub realized_pnl: Option<f64>,
     pub yields: Option<f64>,
     pub yield_redemption_date: String,
 }
 
-impl Default for CommissionReportResponse {
+impl Default for CommissionAndFeesReportResponse {
     fn default() -> Self {
         Self {
             execution_id: TEST_EXEC_ID.to_string(),
-            commission: 1.0,
+            commission_and_fees: 1.0,
             currency: "USD".to_string(),
             realized_pnl: None,
             yields: None,
@@ -163,13 +139,13 @@ impl Default for CommissionReportResponse {
     }
 }
 
-impl CommissionReportResponse {
+impl CommissionAndFeesReportResponse {
     pub fn execution_id(mut self, v: impl Into<String>) -> Self {
         self.execution_id = v.into();
         self
     }
-    pub fn commission(mut self, v: f64) -> Self {
-        self.commission = v;
+    pub fn commission_and_fees(mut self, v: f64) -> Self {
+        self.commission_and_fees = v;
         self
     }
     pub fn currency(mut self, v: impl Into<String>) -> Self {
@@ -186,28 +162,13 @@ impl CommissionReportResponse {
     }
 }
 
-impl ResponseEncoder for CommissionReportResponse {
-    fn fields(&self) -> Vec<String> {
-        vec![
-            "59".to_string(),
-            "1".to_string(),
-            self.execution_id.clone(),
-            self.commission.to_string(),
-            self.currency.clone(),
-            opt_double_str(self.realized_pnl),
-            opt_double_str(self.yields),
-            self.yield_redemption_date.clone(),
-        ]
-    }
-}
-
-impl ResponseProtoEncoder for CommissionReportResponse {
+impl ResponseProtoEncoder for CommissionAndFeesReportResponse {
     type Proto = proto::CommissionAndFeesReport;
 
     fn to_proto(&self) -> Self::Proto {
         proto::CommissionAndFeesReport {
             exec_id: Some(self.execution_id.clone()),
-            commission_and_fees: Some(self.commission),
+            commission_and_fees: Some(self.commission_and_fees),
             currency: Some(self.currency.clone()),
             realized_pnl: self.realized_pnl,
             bond_yield: self.yields,
@@ -220,10 +181,79 @@ impl ResponseProtoEncoder for CommissionReportResponse {
     }
 }
 
-// --- ExecutionData (msg 11) ---
+// --- OrderBound (msg 100) ---
 //
-// Server version >= LAST_LIQUIDITY (136): version field dropped, model_code + last_liquidity emitted.
-// PENDING_PRICE_REVISION (178) and SUBMITTER (198) are above SIZE_RULES (164), so those fields are NOT emitted.
+// Fields are `Option` so a test can drop one to exercise the decoder's
+// missing-field path via struct update syntax: `OrderBoundResponse { perm_id: None, ..order_bound() }`.
+// The default `perm_id` exceeds `i32::MAX` on purpose — it proves the 64-bit path.
+
+#[derive(Clone, Copy, Debug)]
+pub struct OrderBoundResponse {
+    pub perm_id: Option<i64>,
+    pub client_id: Option<i32>,
+    pub order_id: Option<i32>,
+}
+
+impl Default for OrderBoundResponse {
+    fn default() -> Self {
+        Self {
+            perm_id: Some(9_876_543_210),
+            client_id: Some(0),
+            order_id: Some(42),
+        }
+    }
+}
+
+impl OrderBoundResponse {
+    pub fn client_id(mut self, v: i32) -> Self {
+        self.client_id = Some(v);
+        self
+    }
+}
+
+impl ResponseProtoEncoder for OrderBoundResponse {
+    type Proto = proto::OrderBound;
+
+    fn to_proto(&self) -> Self::Proto {
+        proto::OrderBound {
+            perm_id: self.perm_id,
+            client_id: self.client_id,
+            order_id: self.order_id,
+        }
+    }
+}
+
+// --- NextValidId (msg 9) ---
+
+#[derive(Clone, Copy, Debug)]
+pub struct NextValidIdResponse {
+    pub order_id: i32,
+}
+
+impl Default for NextValidIdResponse {
+    fn default() -> Self {
+        Self { order_id: 90 }
+    }
+}
+
+impl NextValidIdResponse {
+    pub fn order_id(mut self, v: i32) -> Self {
+        self.order_id = v;
+        self
+    }
+}
+
+impl ResponseProtoEncoder for NextValidIdResponse {
+    type Proto = proto::NextValidId;
+
+    fn to_proto(&self) -> Self::Proto {
+        proto::NextValidId {
+            order_id: Some(self.order_id),
+        }
+    }
+}
+
+// --- ExecutionData (msg 11) ---
 
 #[derive(Clone, Debug)]
 pub struct ExecutionDataResponse {
@@ -232,10 +262,6 @@ pub struct ExecutionDataResponse {
     pub contract_id: i32,
     pub symbol: String,
     pub security_type: String,
-    pub last_trade_date_or_contract_month: String,
-    pub strike: f64,
-    pub right: String,
-    pub multiplier: String,
     pub exchange: String,
     pub currency: String,
     pub local_symbol: String,
@@ -249,14 +275,15 @@ pub struct ExecutionDataResponse {
     pub price: f64,
     pub perm_id: i64,
     pub client_id: i32,
-    pub liquidation: i32,
+    pub is_liquidation: bool,
     pub cumulative_quantity: f64,
     pub average_price: f64,
-    pub order_reference: String,
+    pub order_ref: String,
     pub ev_rule: String,
     pub ev_multiplier: Option<f64>,
     pub model_code: String,
     pub last_liquidity: i32,
+    pub option_exercise_type: Option<i32>,
 }
 
 impl Default for ExecutionDataResponse {
@@ -267,10 +294,6 @@ impl Default for ExecutionDataResponse {
             contract_id: 76792991,
             symbol: "TSLA".to_string(),
             security_type: "STK".to_string(),
-            last_trade_date_or_contract_month: String::new(),
-            strike: 0.0,
-            right: String::new(),
-            multiplier: String::new(),
             exchange: "ISLAND".to_string(),
             currency: "USD".to_string(),
             local_symbol: "TSLA".to_string(),
@@ -284,14 +307,15 @@ impl Default for ExecutionDataResponse {
             price: 196.52,
             perm_id: TEST_PERM_ID,
             client_id: 100,
-            liquidation: 0,
+            is_liquidation: false,
             cumulative_quantity: 100.0,
             average_price: 196.52,
-            order_reference: String::new(),
+            order_ref: String::new(),
             ev_rule: String::new(),
             ev_multiplier: None,
             model_code: String::new(),
             last_liquidity: 2,
+            option_exercise_type: None,
         }
     }
 }
@@ -299,6 +323,10 @@ impl Default for ExecutionDataResponse {
 impl ExecutionDataResponse {
     pub fn request_id(mut self, v: i32) -> Self {
         self.request_id = v;
+        self
+    }
+    pub fn client_id(mut self, v: i32) -> Self {
+        self.client_id = v;
         self
     }
     pub fn order_id(mut self, v: i32) -> Self {
@@ -341,47 +369,17 @@ impl ExecutionDataResponse {
         self.perm_id = v;
         self
     }
+    pub fn liquidation(mut self, v: bool) -> Self {
+        self.is_liquidation = v;
+        self
+    }
     pub fn last_liquidity(mut self, v: i32) -> Self {
         self.last_liquidity = v;
         self
     }
-}
-
-impl ResponseEncoder for ExecutionDataResponse {
-    fn fields(&self) -> Vec<String> {
-        vec![
-            "11".to_string(),
-            self.request_id.to_string(),
-            self.order_id.to_string(),
-            self.contract_id.to_string(),
-            self.symbol.clone(),
-            self.security_type.clone(),
-            self.last_trade_date_or_contract_month.clone(),
-            self.strike.to_string(),
-            self.right.clone(),
-            self.multiplier.clone(),
-            self.exchange.clone(),
-            self.currency.clone(),
-            self.local_symbol.clone(),
-            self.trading_class.clone(),
-            self.execution_id.clone(),
-            self.time.clone(),
-            self.account.clone(),
-            self.exec_exchange.clone(),
-            self.side.clone(),
-            self.shares.to_string(),
-            self.price.to_string(),
-            self.perm_id.to_string(),
-            self.client_id.to_string(),
-            self.liquidation.to_string(),
-            self.cumulative_quantity.to_string(),
-            self.average_price.to_string(),
-            self.order_reference.clone(),
-            self.ev_rule.clone(),
-            opt_double_str(self.ev_multiplier),
-            self.model_code.clone(),
-            self.last_liquidity.to_string(),
-        ]
+    pub fn option_exercise_type(mut self, v: i32) -> Self {
+        self.option_exercise_type = Some(v);
+        self
     }
 }
 
@@ -412,14 +410,15 @@ impl ResponseProtoEncoder for ExecutionDataResponse {
                 price: Some(self.price),
                 perm_id: Some(self.perm_id),
                 client_id: Some(self.client_id),
-                is_liquidation: Some(self.liquidation != 0),
+                is_liquidation: Some(self.is_liquidation),
                 cum_qty: Some(self.cumulative_quantity.to_string()),
                 avg_price: Some(self.average_price),
-                order_ref: some_str(&self.order_reference),
+                order_ref: some_str(&self.order_ref),
                 ev_rule: some_str(&self.ev_rule),
                 ev_multiplier: self.ev_multiplier,
                 model_code: some_str(&self.model_code),
                 last_liquidity: Some(self.last_liquidity),
+                opt_exercise_or_lapse_type: self.option_exercise_type,
                 ..Default::default()
             }),
         }
@@ -437,23 +436,32 @@ pub struct OpenOrderResponse {
     pub symbol: String,
     pub security_type: String,
     pub last_trade_date_or_contract_month: String,
-    pub strike: f64,
+    pub strike: Option<f64>,
     pub right: String,
-    pub multiplier: String,
+    pub multiplier: Option<f64>,
     pub exchange: String,
     pub currency: String,
     pub local_symbol: String,
     pub trading_class: String,
+    pub security_id_type: String,
     pub action: String,
     pub total_quantity: f64,
     pub order_type: String,
     pub limit_price: Option<f64>,
     pub aux_price: Option<f64>,
+    pub trailing_percent: Option<f64>,
+    pub trail_stop_price: Option<f64>,
+    pub limit_price_offset: Option<f64>,
     pub tif: String,
     pub account: String,
     pub client_id: i32,
     pub perm_id: i64,
     pub status: OrderStatusKind,
+    pub conditions: Vec<proto::OrderCondition>,
+    pub initial_margin_before: Option<f64>,
+    pub commission_and_fees: Option<f64>,
+    pub suggested_size: Option<String>,
+    pub warning_text: String,
 }
 
 impl Default for OpenOrderResponse {
@@ -464,23 +472,32 @@ impl Default for OpenOrderResponse {
             symbol: "TSLA".to_string(),
             security_type: "STK".to_string(),
             last_trade_date_or_contract_month: String::new(),
-            strike: 0.0,
+            strike: None,
             right: String::new(),
-            multiplier: String::new(),
+            multiplier: None,
             exchange: "SMART".to_string(),
             currency: "USD".to_string(),
             local_symbol: "TSLA".to_string(),
             trading_class: "NMS".to_string(),
+            security_id_type: String::new(),
             action: "BUY".to_string(),
             total_quantity: 100.0,
             order_type: "MKT".to_string(),
             limit_price: Some(0.0),
             aux_price: Some(0.0),
+            trailing_percent: None,
+            trail_stop_price: None,
+            limit_price_offset: None,
             tif: "DAY".to_string(),
             account: TEST_ACCOUNT.to_string(),
             client_id: 100,
             perm_id: TEST_PERM_ID,
             status: OrderStatusKind::Submitted,
+            conditions: Vec::new(),
+            initial_margin_before: None,
+            commission_and_fees: None,
+            suggested_size: None,
+            warning_text: String::new(),
         }
     }
 }
@@ -488,6 +505,10 @@ impl Default for OpenOrderResponse {
 impl OpenOrderResponse {
     pub fn order_id(mut self, v: i32) -> Self {
         self.order_id = v;
+        self
+    }
+    pub fn client_id(mut self, v: i32) -> Self {
+        self.client_id = v;
         self
     }
     pub fn contract_id(mut self, v: i32) -> Self {
@@ -506,7 +527,7 @@ impl OpenOrderResponse {
         self.last_trade_date_or_contract_month = v.into();
         self
     }
-    pub fn strike(mut self, v: f64) -> Self {
+    pub fn strike(mut self, v: Option<f64>) -> Self {
         self.strike = v;
         self
     }
@@ -514,8 +535,8 @@ impl OpenOrderResponse {
         self.right = v.into();
         self
     }
-    pub fn multiplier(mut self, v: impl Into<String>) -> Self {
-        self.multiplier = v.into();
+    pub fn multiplier(mut self, v: Option<f64>) -> Self {
+        self.multiplier = v;
         self
     }
     pub fn exchange(mut self, v: impl Into<String>) -> Self {
@@ -530,8 +551,16 @@ impl OpenOrderResponse {
         self.trading_class = v.into();
         self
     }
+    pub fn security_id_type(mut self, v: impl Into<String>) -> Self {
+        self.security_id_type = v.into();
+        self
+    }
     pub fn action(mut self, v: impl Into<String>) -> Self {
         self.action = v.into();
+        self
+    }
+    pub fn tif(mut self, v: impl Into<String>) -> Self {
+        self.tif = v.into();
         self
     }
     pub fn total_quantity(mut self, v: f64) -> Self {
@@ -550,12 +579,44 @@ impl OpenOrderResponse {
         self.aux_price = v;
         self
     }
+    pub fn trailing_percent(mut self, v: Option<f64>) -> Self {
+        self.trailing_percent = v;
+        self
+    }
+    pub fn trail_stop_price(mut self, v: Option<f64>) -> Self {
+        self.trail_stop_price = v;
+        self
+    }
+    pub fn limit_price_offset(mut self, v: Option<f64>) -> Self {
+        self.limit_price_offset = v;
+        self
+    }
     pub fn perm_id(mut self, v: i64) -> Self {
         self.perm_id = v;
         self
     }
     pub fn status(mut self, v: OrderStatusKind) -> Self {
         self.status = v;
+        self
+    }
+    pub fn conditions(mut self, v: Vec<proto::OrderCondition>) -> Self {
+        self.conditions = v;
+        self
+    }
+    pub fn initial_margin_before(mut self, v: f64) -> Self {
+        self.initial_margin_before = Some(v);
+        self
+    }
+    pub fn commission_and_fees(mut self, v: f64) -> Self {
+        self.commission_and_fees = Some(v);
+        self
+    }
+    pub fn suggested_size(mut self, v: impl Into<String>) -> Self {
+        self.suggested_size = Some(v.into());
+        self
+    }
+    pub fn warning_text(mut self, v: impl Into<String>) -> Self {
+        self.warning_text = v.into();
         self
     }
 }
@@ -571,13 +632,14 @@ impl ResponseProtoEncoder for OpenOrderResponse {
                 symbol: Some(self.symbol.clone()),
                 sec_type: Some(self.security_type.clone()),
                 last_trade_date_or_contract_month: some_str(&self.last_trade_date_or_contract_month),
-                strike: Some(self.strike),
+                strike: self.strike,
                 right: some_str(&self.right),
-                multiplier: self.multiplier.parse().ok(),
+                multiplier: self.multiplier,
                 exchange: Some(self.exchange.clone()),
                 currency: Some(self.currency.clone()),
                 local_symbol: Some(self.local_symbol.clone()),
                 trading_class: Some(self.trading_class.clone()),
+                sec_id_type: some_str(&self.security_id_type),
                 ..Default::default()
             }),
             order: Some(proto::Order {
@@ -588,13 +650,21 @@ impl ResponseProtoEncoder for OpenOrderResponse {
                 order_type: Some(self.order_type.clone()),
                 lmt_price: self.limit_price,
                 aux_price: self.aux_price,
+                trailing_percent: self.trailing_percent,
+                trail_stop_price: self.trail_stop_price,
+                lmt_price_offset: self.limit_price_offset,
                 tif: Some(self.tif.clone()),
                 account: Some(self.account.clone()),
                 perm_id: Some(self.perm_id),
+                conditions: self.conditions.clone(),
                 ..Default::default()
             }),
             order_state: Some(proto::OrderState {
                 status: Some(self.status.to_string()),
+                init_margin_before: self.initial_margin_before,
+                commission_and_fees: self.commission_and_fees,
+                suggested_size: self.suggested_size.clone(),
+                warning_text: some_str(&self.warning_text),
                 ..Default::default()
             }),
         }
@@ -611,9 +681,9 @@ pub struct CompletedOrderResponse {
     pub symbol: String,
     pub security_type: String,
     pub last_trade_date_or_contract_month: String,
-    pub strike: f64,
+    pub strike: Option<f64>,
     pub right: String,
-    pub multiplier: String,
+    pub multiplier: Option<f64>,
     pub exchange: String,
     pub currency: String,
     pub local_symbol: String,
@@ -626,6 +696,9 @@ pub struct CompletedOrderResponse {
     pub tif: String,
     pub account: String,
     pub perm_id: i64,
+    pub order_id: i32,
+    pub client_id: i32,
+    pub filled_quantity: f64,
     pub status: OrderStatusKind,
     pub trail_stop_price: Option<f64>,
     pub shareholder: String,
@@ -640,21 +713,24 @@ impl Default for CompletedOrderResponse {
             symbol: "AAPL".to_string(),
             security_type: "STK".to_string(),
             last_trade_date_or_contract_month: String::new(),
-            strike: 0.0,
+            strike: None,
             right: String::new(),
-            multiplier: String::new(),
+            multiplier: None,
             exchange: "SMART".to_string(),
             currency: "USD".to_string(),
             local_symbol: "AAPL".to_string(),
             trading_class: "NMS".to_string(),
             action: "BUY".to_string(),
-            total_quantity: 100.0,
+            total_quantity: 0.0,
             order_type: "MKT".to_string(),
             limit_price: Some(0.0),
             aux_price: Some(0.0),
             tif: "DAY".to_string(),
             account: TEST_ACCOUNT.to_string(),
             perm_id: 1377295418,
+            order_id: 0,
+            client_id: 0,
+            filled_quantity: 100.0,
             status: OrderStatusKind::Filled,
             trail_stop_price: None,
             shareholder: "Not an insider or substantial shareholder".to_string(),
@@ -681,16 +757,8 @@ impl CompletedOrderResponse {
         self.last_trade_date_or_contract_month = v.into();
         self
     }
-    pub fn strike(mut self, v: f64) -> Self {
-        self.strike = v;
-        self
-    }
-    pub fn right(mut self, v: impl Into<String>) -> Self {
-        self.right = v.into();
-        self
-    }
-    pub fn multiplier(mut self, v: impl Into<String>) -> Self {
-        self.multiplier = v.into();
+    pub fn multiplier(mut self, v: Option<f64>) -> Self {
+        self.multiplier = v;
         self
     }
     pub fn exchange(mut self, v: impl Into<String>) -> Self {
@@ -703,10 +771,6 @@ impl CompletedOrderResponse {
     }
     pub fn trading_class(mut self, v: impl Into<String>) -> Self {
         self.trading_class = v.into();
-        self
-    }
-    pub fn action(mut self, v: impl Into<String>) -> Self {
-        self.action = v.into();
         self
     }
     pub fn total_quantity(mut self, v: f64) -> Self {
@@ -727,6 +791,18 @@ impl CompletedOrderResponse {
     }
     pub fn status(mut self, v: OrderStatusKind) -> Self {
         self.status = v;
+        self
+    }
+    pub fn order_id(mut self, v: i32) -> Self {
+        self.order_id = v;
+        self
+    }
+    pub fn client_id(mut self, v: i32) -> Self {
+        self.client_id = v;
+        self
+    }
+    pub fn filled_quantity(mut self, v: f64) -> Self {
+        self.filled_quantity = v;
         self
     }
     pub fn trail_stop_price(mut self, v: Option<f64>) -> Self {
@@ -753,9 +829,9 @@ impl ResponseProtoEncoder for CompletedOrderResponse {
                 symbol: Some(self.symbol.clone()),
                 sec_type: Some(self.security_type.clone()),
                 last_trade_date_or_contract_month: some_str(&self.last_trade_date_or_contract_month),
-                strike: Some(self.strike),
+                strike: self.strike,
                 right: some_str(&self.right),
-                multiplier: self.multiplier.parse().ok(),
+                multiplier: self.multiplier,
                 exchange: Some(self.exchange.clone()),
                 currency: Some(self.currency.clone()),
                 local_symbol: Some(self.local_symbol.clone()),
@@ -771,6 +847,9 @@ impl ResponseProtoEncoder for CompletedOrderResponse {
                 tif: Some(self.tif.clone()),
                 account: Some(self.account.clone()),
                 perm_id: Some(self.perm_id),
+                order_id: Some(self.order_id),
+                client_id: Some(self.client_id),
+                filled_quantity: Some(self.filled_quantity.to_string()),
                 trail_stop_price: self.trail_stop_price,
                 shareholder: some_str(&self.shareholder),
                 ..Default::default()
@@ -789,12 +868,6 @@ impl ResponseProtoEncoder for CompletedOrderResponse {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenOrderEndResponse;
-
-impl ResponseEncoder for OpenOrderEndResponse {
-    fn fields(&self) -> Vec<String> {
-        vec!["53".to_string(), "1".to_string()]
-    }
-}
 
 impl ResponseProtoEncoder for OpenOrderEndResponse {
     type Proto = proto::OpenOrdersEnd;
@@ -819,19 +892,6 @@ impl Default for ExecutionDataEndResponse {
     }
 }
 
-impl ExecutionDataEndResponse {
-    pub fn request_id(mut self, v: i32) -> Self {
-        self.request_id = v;
-        self
-    }
-}
-
-impl ResponseEncoder for ExecutionDataEndResponse {
-    fn fields(&self) -> Vec<String> {
-        vec!["55".to_string(), "1".to_string(), self.request_id.to_string()]
-    }
-}
-
 impl ResponseProtoEncoder for ExecutionDataEndResponse {
     type Proto = proto::ExecutionDetailsEnd;
 
@@ -846,12 +906,6 @@ impl ResponseProtoEncoder for ExecutionDataEndResponse {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CompletedOrdersEndResponse;
-
-impl ResponseEncoder for CompletedOrdersEndResponse {
-    fn fields(&self) -> Vec<String> {
-        vec!["102".to_string()]
-    }
-}
 
 impl ResponseProtoEncoder for CompletedOrdersEndResponse {
     type Proto = proto::CompletedOrdersEnd;
@@ -911,17 +965,28 @@ impl RequestEncoder for PlaceOrderRequestBuilder {
     }
 }
 
+/// Wire form of an `OrderCancel`, written out field by field rather than through
+/// the production encoder so request assertions check the mapping.
+fn order_cancel_proto(order_cancel: &OrderCancel) -> proto::OrderCancel {
+    let non_empty = |v: &str| (!v.is_empty()).then(|| v.to_owned());
+    proto::OrderCancel {
+        manual_order_cancel_time: order_cancel.manual_order_cancel_time.as_ref().map(ToField::to_field),
+        ext_operator: non_empty(&order_cancel.ext_operator),
+        manual_order_indicator: order_cancel.manual_order_indicator,
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CancelOrderRequestBuilder {
     pub order_id: i32,
-    pub manual_order_cancel_time: String,
+    pub order_cancel: OrderCancel,
 }
 
 impl Default for CancelOrderRequestBuilder {
     fn default() -> Self {
         Self {
             order_id: 13,
-            manual_order_cancel_time: String::new(),
+            order_cancel: OrderCancel::default(),
         }
     }
 }
@@ -931,8 +996,9 @@ impl CancelOrderRequestBuilder {
         self.order_id = v;
         self
     }
-    pub fn manual_order_cancel_time(mut self, v: impl Into<String>) -> Self {
-        self.manual_order_cancel_time = v.into();
+
+    pub fn order_cancel(mut self, v: OrderCancel) -> Self {
+        self.order_cancel = v;
         self
     }
 }
@@ -944,7 +1010,7 @@ impl RequestEncoder for CancelOrderRequestBuilder {
     fn to_proto(&self) -> Self::Proto {
         proto::CancelOrderRequest {
             order_id: Some(self.order_id),
-            order_cancel: Some(encode_order_cancel(&self.manual_order_cancel_time)),
+            order_cancel: Some(order_cancel_proto(&self.order_cancel)),
         }
     }
 }
@@ -1050,12 +1116,12 @@ impl RequestEncoder for ExecutionsRequestBuilder {
 
 #[derive(Clone, Debug, Default)]
 pub struct GlobalCancelRequestBuilder {
-    pub manual_order_cancel_time: String,
+    pub order_cancel: OrderCancel,
 }
 
 impl GlobalCancelRequestBuilder {
-    pub fn manual_order_cancel_time(mut self, v: impl Into<String>) -> Self {
-        self.manual_order_cancel_time = v.into();
+    pub fn order_cancel(mut self, v: OrderCancel) -> Self {
+        self.order_cancel = v;
         self
     }
 }
@@ -1066,7 +1132,7 @@ impl RequestEncoder for GlobalCancelRequestBuilder {
 
     fn to_proto(&self) -> Self::Proto {
         proto::GlobalCancelRequest {
-            order_cancel: Some(encode_order_cancel(&self.manual_order_cancel_time)),
+            order_cancel: Some(order_cancel_proto(&self.order_cancel)),
         }
     }
 }
@@ -1092,6 +1158,8 @@ pub struct ExerciseOptionsRequestBuilder {
     pub account: String,
     pub r#override: bool,
     pub manual_order_time: Option<String>,
+    pub customer_account: String,
+    pub professional_customer: bool,
 }
 
 impl Default for ExerciseOptionsRequestBuilder {
@@ -1104,6 +1172,8 @@ impl Default for ExerciseOptionsRequestBuilder {
             account: String::new(),
             r#override: false,
             manual_order_time: None,
+            customer_account: String::new(),
+            professional_customer: false,
         }
     }
 }
@@ -1133,6 +1203,14 @@ impl ExerciseOptionsRequestBuilder {
         self.r#override = v;
         self
     }
+    pub fn customer_account(mut self, v: impl Into<String>) -> Self {
+        self.customer_account = v.into();
+        self
+    }
+    pub fn professional_customer(mut self, v: bool) -> Self {
+        self.professional_customer = v;
+        self
+    }
 }
 
 impl RequestEncoder for ExerciseOptionsRequestBuilder {
@@ -1148,8 +1226,8 @@ impl RequestEncoder for ExerciseOptionsRequestBuilder {
             account: some_str(&self.account),
             r#override: some_bool(self.r#override),
             manual_order_time: self.manual_order_time.clone(),
-            customer_account: None,
-            professional_customer: None,
+            customer_account: some_str(&self.customer_account),
+            professional_customer: some_bool(self.professional_customer),
         }
     }
 }
@@ -1162,8 +1240,16 @@ pub fn order_status() -> OrderStatusResponse {
     OrderStatusResponse::default()
 }
 
-pub fn commission_report() -> CommissionReportResponse {
-    CommissionReportResponse::default()
+pub fn commission_and_fees_report() -> CommissionAndFeesReportResponse {
+    CommissionAndFeesReportResponse::default()
+}
+
+pub fn order_bound() -> OrderBoundResponse {
+    OrderBoundResponse::default()
+}
+
+pub fn next_valid_id() -> NextValidIdResponse {
+    NextValidIdResponse::default()
 }
 
 pub fn execution_data() -> ExecutionDataResponse {
@@ -1229,7 +1315,3 @@ pub fn next_valid_order_id_request() -> NextValidOrderIdRequestBuilder {
 pub fn exercise_options_request() -> ExerciseOptionsRequestBuilder {
     ExerciseOptionsRequestBuilder::default()
 }
-
-#[cfg(test)]
-#[path = "orders_tests.rs"]
-mod tests;

@@ -1,22 +1,21 @@
 //! Synchronous implementation of news functionality
 
-use std::sync::Arc;
-
-use time::OffsetDateTime;
-
 use super::common::{self, decoders, encoders};
 use super::*;
-use crate::client::blocking::{SharesChannel, Subscription};
+use crate::client::blocking::{ClientRequestBuilders, Subscription, SubscriptionBuilderExt};
 use crate::client::sync::Client;
+use crate::common::request_helpers::{self, expect_proto, OneShotKind};
+use crate::common::retry::blocking::retry_on_connection_reset;
 use crate::contracts::Contract;
+use crate::contracts::ContractId;
 use crate::messages::OutgoingMessages;
-use crate::{server_versions, Error};
-
-impl SharesChannel for Vec<NewsProvider> {}
-impl SharesChannel for Subscription<NewsBulletin> {}
+use crate::Error;
 
 impl Client {
     /// Requests news providers which the user has subscribed to.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS sends no answer within 30 seconds, or within [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout) when set.
     ///
     /// # Examples
     ///
@@ -31,102 +30,67 @@ impl Client {
     /// }
     /// ```
     pub fn news_providers(&self) -> Result<Vec<NewsProvider>, Error> {
-        self.check_server_version(server_versions::REQ_NEWS_PROVIDERS, "It does not support news providers requests.")?;
-
-        let request = encoders::encode_request_news_providers()?;
-        let subscription = self.send_shared_request(OutgoingMessages::RequestNewsProviders, request)?;
-
-        match subscription.next() {
-            Some(Ok(message)) => decoders::decode_news_providers(&message),
-            Some(Err(Error::ConnectionReset)) => self.news_providers(),
-            Some(Err(e)) => Err(e),
-            None => Err(Error::UnexpectedEndOfStream),
-        }
+        request_helpers::blocking::one_shot_shared(
+            self,
+            OutgoingMessages::RequestNewsProviders,
+            encoders::encode_request_news_providers,
+            expect_proto(decoders::decode_news_providers_proto),
+        )
     }
 
     /// Subscribes to IB's News Bulletins.
     ///
     /// # Arguments
     ///
-    /// * `all_messages` - If set to true, will return all the existing bulletins for the current day, set to false to receive only the new bulletins.
+    /// * `all_messages` - [`AllMessages::Yes`] returns all the existing bulletins for the current day; [`AllMessages::No`] only the new bulletins.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use ibapi::client::blocking::Client;
+    /// use ibapi::news::AllMessages;
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
     ///
-    /// let news_bulletins = client.news_bulletins(true).expect("request news providers failed");
-    /// for news_bulletin in &news_bulletins {
-    ///   println!("news bulletin {news_bulletin:?}");
+    /// let subscription = client.news_bulletins(AllMessages::Yes).expect("news_bulletins failed");
+    /// for bulletin in subscription.iter_data() {
+    ///     println!("{bulletin:?}");
     /// }
     /// ```
-    pub fn news_bulletins(&self, all_messages: bool) -> Result<Subscription<NewsBulletin>, Error> {
+    pub fn news_bulletins(&self, all_messages: AllMessages) -> Result<Subscription<NewsBulletin>, Error> {
         let request = encoders::encode_request_news_bulletins(all_messages)?;
-        let subscription = self.send_shared_request(OutgoingMessages::RequestNewsBulletins, request)?;
-
-        Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, self.decoder_context()))
+        self.subscription().send_shared(OutgoingMessages::RequestNewsBulletins, request)
     }
 
-    /// Requests historical news headlines.
+    /// Starts a historical news request for a contract: the newest headlines from
+    /// `provider_codes`, narrowed with [`before`](HistoricalNewsBuilder::before) or
+    /// [`since`](HistoricalNewsBuilder::since) and sized with
+    /// [`limit`](HistoricalNewsBuilder::limit). Send it with
+    /// [`page`](HistoricalNewsBuilder::page) for the headlines and TWS's `has_more` flag, or
+    /// [`subscribe`](HistoricalNewsBuilder::subscribe) to stream them.
     ///
     /// # Arguments
     ///
     /// * `contract_id`    - Contract ID of ticker. See [contract_details](Client::contract_details) for how to retrieve contract ID.
-    /// * `provider_codes` - A list of provider codes.
-    /// * `start_time`     - Marks the (exclusive) start of the date range.
-    /// * `end_time`       - Marks the (inclusive) end of the date range.
-    /// * `total_results`  - The maximum number of headlines to fetch (1 – 300)
+    /// * `provider_codes` - The provider codes to search, from [news_providers](Client::news_providers).
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use ibapi::client::blocking::Client;
-    /// use ibapi::contracts::Contract; // Or remove if conId is always known
-    /// use time::macros::datetime;
     ///
-    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// # fn main() -> Result<(), ibapi::Error> {
+    /// let client = Client::connect("127.0.0.1:4002", 100)?;
     ///
-    /// // Example: Fetch historical news for a known contract ID (e.g., AAPL's conId)
-    /// let contract_id = 265598;
-    /// let provider_codes = &["DJNL", "BRFG"]; // Example provider codes
-    /// // Define a past date range for the news query
-    /// let start_time = datetime!(2023-01-01 0:00 UTC);
-    /// let end_time = datetime!(2023-01-02 0:00 UTC);
-    /// let total_results = 5u8; // Request a small number of articles for the example
-    ///
-    /// let articles_subscription = client.historical_news(
-    ///     contract_id,
-    ///     provider_codes,
-    ///     start_time,
-    ///     end_time,
-    ///     total_results,
-    /// ).expect("request historical news failed");
-    ///
-    /// println!("Requested historical news articles:");
-    /// for article in articles_subscription.iter_data().take(total_results as usize) {
-    ///     let article = article?;
-    ///     println!("- Headline: {}, ID: {}, Provider: {}, Time: {}",
-    ///              article.headline, article.article_id, article.provider_code, article.time);
+    /// let page = client.historical_news(265598, &["DJ-N", "BRFG"]).limit(10).page()?; // AAPL
+    /// for headline in &page.headlines {
+    ///     println!("{:?}: {}", headline.time, headline.headline);
     /// }
-    /// # Ok::<(), ibapi::Error>(())
+    /// # Ok(())
+    /// # }
     /// ```
-    pub fn historical_news(
-        &self,
-        contract_id: i32,
-        provider_codes: &[&str],
-        start_time: OffsetDateTime,
-        end_time: OffsetDateTime,
-        total_results: u8,
-    ) -> Result<Subscription<NewsArticle>, Error> {
-        self.check_server_version(server_versions::REQ_HISTORICAL_NEWS, "It does not support historical news requests.")?;
-
-        let request_id = self.next_request_id();
-        let request = encoders::encode_request_historical_news(request_id, contract_id, provider_codes, start_time, end_time, total_results)?;
-        let subscription = self.send_request(request_id, request)?;
-
-        Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, self.decoder_context()))
+    pub fn historical_news<'a>(&'a self, contract_id: impl Into<ContractId>, provider_codes: &'a [&'a str]) -> HistoricalNewsBuilder<'a, Self> {
+        HistoricalNewsBuilder::new(self, contract_id, provider_codes)
     }
 
     /// Requests news article body given articleId.
@@ -135,6 +99,12 @@ impl Client {
     ///
     /// * `provider_code` - Short code indicating news provider, e.g. FLY.
     /// * `article_id`    - ID of the specific article.
+    ///
+    /// An article type this version doesn't model comes back as [`ArticleType::Unknown`], with
+    /// `article_text` as TWS sent it.
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout).
     ///
     /// # Examples
     ///
@@ -151,18 +121,11 @@ impl Client {
     /// println!("{article:?}");
     /// ```
     pub fn news_article(&self, provider_code: &str, article_id: &str) -> Result<NewsArticleBody, Error> {
-        self.check_server_version(server_versions::REQ_NEWS_ARTICLE, "It does not support news article requests.")?;
-
-        let request_id = self.next_request_id();
-        let request = encoders::encode_request_news_article(request_id, provider_code, article_id)?;
-
-        let subscription = self.send_request(request_id, request)?;
-        match subscription.next() {
-            Some(Ok(message)) => decoders::decode_news_article(&message),
-            Some(Err(Error::ConnectionReset)) => self.news_article(provider_code, article_id),
-            Some(Err(e)) => Err(e),
-            None => Err(Error::UnexpectedEndOfStream),
-        }
+        request_helpers::blocking::one_shot_by_request_id(
+            self,
+            |request_id| encoders::encode_request_news_article(request_id, provider_code, article_id),
+            expect_proto(decoders::decode_news_article_proto),
+        )
     }
 
     /// Requests realtime contract specific news
@@ -184,23 +147,26 @@ impl Client {
     /// let provider_codes = ["DJ-N"];
     ///
     /// let subscription = client.contract_news(&contract, &provider_codes).expect("request contract news failed");
-    /// for article in &subscription {
-    ///     println!("{article:?}");
+    /// for article in subscription.iter_data() {
+    ///     match article {
+    ///         Ok(article) => println!("{article:?}"),
+    ///         Err(e) => eprintln!("error: {e}"),
+    ///     }
     /// }
     /// ```
-    pub fn contract_news(&self, contract: &Contract, provider_codes: &[&str]) -> Result<Subscription<NewsArticle>, Error> {
-        let request_id = self.next_request_id();
-        let request = common::encode_contract_news_request(request_id, contract, provider_codes)?;
-        let subscription = self.send_request(request_id, request)?;
-
-        Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, self.decoder_context()))
+    pub fn contract_news(&self, contract: &Contract, provider_codes: &[&str]) -> Result<Subscription<NewsHeadline>, Error> {
+        let builder = self.request();
+        let request = encoders::encode_contract_news_request(builder.request_id(), contract, provider_codes)?;
+        builder.send_with_context(request, common::tick_news_context(self.decoder_context()))
     }
 
     /// Requests realtime BroadTape News
     ///
     /// # Arguments
     ///
-    /// * `provider_code` - Short codes indicating news provider, e.g. DJ-N.
+    /// * `provider_code` - Short code of a broad tape news source, e.g. BRFG. Not every code
+    ///   `news_providers` lists is one: TWS answers 321 for `DJ-N` (live: 2026-12-02, paper; see
+    ///   `docs/wire-facts/news.md#ticknews-through-reqmktdata-on-a-news-contract`).
     ///
     /// # Examples
     ///
@@ -212,17 +178,50 @@ impl Client {
     /// let provider_code = "BRFG";
     ///
     /// let subscription = client.broad_tape_news(provider_code).expect("request broad tape news failed");
-    /// for article in &subscription {
-    ///     println!("{article:?}");
+    /// for article in subscription.iter_data() {
+    ///     match article {
+    ///         Ok(article) => println!("{article:?}"),
+    ///         Err(e) => eprintln!("error: {e}"),
+    ///     }
     /// }
     /// ```
-    pub fn broad_tape_news(&self, provider_code: &str) -> Result<Subscription<NewsArticle>, Error> {
-        let request_id = self.next_request_id();
-        let request = common::encode_broad_tape_news_request(request_id, provider_code)?;
-        let subscription = self.send_request(request_id, request)?;
-
-        Ok(Subscription::new(Arc::clone(&self.message_bus), subscription, self.decoder_context()))
+    pub fn broad_tape_news(&self, provider_code: &str) -> Result<Subscription<NewsHeadline>, Error> {
+        let builder = self.request();
+        let request = encoders::encode_broad_tape_news_request(builder.request_id(), provider_code)?;
+        builder.send_with_context(request, common::tick_news_context(self.decoder_context()))
     }
+}
+
+/// The headline stream behind [`HistoricalNewsBuilder::subscribe`].
+pub(super) fn historical_news_subscription(request: &HistoricalNewsBuilder<'_, Client>) -> Result<Subscription<NewsHeadline>, Error> {
+    let builder = request.client.request();
+    let message = request.encode(builder.request_id())?;
+    builder.send(message)
+}
+
+/// The page behind [`HistoricalNewsBuilder::page`].
+pub(super) fn historical_news_page(request: &HistoricalNewsBuilder<'_, Client>) -> Result<HistoricalNewsPage, Error> {
+    let client = request.client;
+    let deadline = request_helpers::blocking::one_shot_deadline(client, OneShotKind::Download);
+    retry_on_connection_reset(client, deadline, || {
+        request_helpers::blocking::check_deadline(deadline)?;
+        let builder = client.request();
+        let message = request.encode(builder.request_id())?;
+        let subscription = builder.send::<HistoricalNewsFrame>(message)?;
+
+        // Only the end frame carries `has_more` and proves the page is
+        // complete, so a close before it is an error.
+        let mut page = HistoricalNewsPage::default();
+        loop {
+            match request_helpers::blocking::next_frame(&subscription, deadline)? {
+                HistoricalNewsFrame::Headline(headline) => page.headlines.push(headline),
+                HistoricalNewsFrame::End { has_more } => {
+                    page.has_more = has_more;
+                    return Ok(page);
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]

@@ -27,32 +27,41 @@ pub(crate) struct MessageRecorder {
 }
 
 impl MessageRecorder {
-    pub fn new(enabled: bool, recording_dir: String) -> Self {
-        Self { enabled, recording_dir }
+    /// A recorder that writes nothing.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            recording_dir: String::new(),
+        }
     }
+
+    /// Read `IBAPI_RECORDING_DIR`. Unset or empty yields [`Self::disabled`].
     pub fn from_env() -> Self {
         match env::var("IBAPI_RECORDING_DIR") {
-            Ok(dir) => {
-                if dir.is_empty() {
-                    MessageRecorder {
-                        enabled: false,
-                        recording_dir: String::from(""),
-                    }
-                } else {
-                    let format = format_description!("[year]-[month]-[day]-[hour]-[minute]");
-                    let now = OffsetDateTime::now_utc();
-                    let instance_id = RECORDER_ID.fetch_add(1, Ordering::SeqCst);
-                    let recording_dir = format!("{}/{}-{}", dir, now.format(&format).unwrap(), instance_id);
+            Ok(dir) if !dir.is_empty() => Self::recording_to(&dir),
+            _ => Self::disabled(),
+        }
+    }
 
-                    fs::create_dir_all(&recording_dir).unwrap();
+    /// Record into a fresh `<dir>/<timestamp>-<instance>` directory.
+    ///
+    /// A diagnostic aid must never be the reason a connection fails: a
+    /// directory that cannot be created downgrades to [`Self::disabled`] with a
+    /// warning, the same policy the raw-frame tap applies in `super::raw_capture`.
+    pub fn recording_to(dir: &str) -> Self {
+        let format = format_description!("[year]-[month]-[day]-[hour]-[minute]");
+        let stamp = OffsetDateTime::now_utc().format(format).unwrap_or_else(|_| String::from("unknown"));
+        let instance_id = RECORDER_ID.fetch_add(1, Ordering::SeqCst);
+        let recording_dir = format!("{dir}/{stamp}-{instance_id}");
 
-                    MessageRecorder::new(true, recording_dir)
-                }
-            }
-            _ => MessageRecorder {
-                enabled: false,
-                recording_dir: String::from(""),
-            },
+        if let Err(err) = fs::create_dir_all(&recording_dir) {
+            warn!("message recording disabled: cannot create {recording_dir}: {err}");
+            return Self::disabled();
+        }
+
+        Self {
+            enabled: true,
+            recording_dir,
         }
     }
 
@@ -73,8 +82,32 @@ impl MessageRecorder {
         }
 
         let record_id = RECORDING_SEQ.fetch_add(1, Ordering::SeqCst);
-        if let Err(err) = fs::write(self.response_file(record_id), message.encode().replace('\0', "|")) {
+        if let Err(err) = fs::write(self.response_file(record_id), Self::render(message)) {
             warn!("failed to record response: {err}");
+        }
+    }
+
+    /// A protobuf response is recorded as its wire frame — the 4-byte big-endian
+    /// message id followed by the payload — which is what `record_request`
+    /// already writes for outbound messages, and what a replay would need.
+    ///
+    /// Text responses keep their pipe-delimited rendering.
+    ///
+    /// This used to be `message.encode()` for both, which joins the parsed text
+    /// fields. A protobuf frame has none, so every recorded response since the
+    /// transition to protobuf-only was the bare message id and nothing else.
+    ///
+    /// The id comes from [`ResponseMessage::message_id`], not from the resolved
+    /// kind. They agree for every recognized id — `IncomingMessages::from` maps
+    /// a value to the variant with that discriminant — but an *un*recognized id
+    /// resolves to `NotValid`, whose discriminant is `-1`. Recording
+    /// `message_type() as i32` therefore fabricated an id for exactly the frames
+    /// worth replaying: an operator capturing a desync burst with
+    /// `IBAPI_RECORDING_DIR` got `-1` where the offending id should be.
+    fn render(message: &ResponseMessage) -> Vec<u8> {
+        match (message.raw_bytes(), message.message_id()) {
+            (Some(payload), Some(id)) => crate::messages::encode_protobuf_message(id, payload),
+            _ => message.encode().replace('\0', "|").into_bytes(),
         }
     }
 

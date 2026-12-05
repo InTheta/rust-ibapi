@@ -5,15 +5,15 @@
 Examples are organized by sync/async mode:
 
 ```bash
-# Sync examples
-cargo run --features sync --example connect
-cargo run --features sync --example market_data
-cargo run --features sync --example positions
+# Async examples (async is the default feature)
+cargo run --example async_connect
+cargo run --example async_market_data
+cargo run --example async_positions
 
-# Async examples  
-cargo run --features async --example async_connect
-cargo run --features async --example async_market_data
-cargo run --features async --example async_positions
+# Sync examples
+cargo run --no-default-features --features sync --example connect
+cargo run --no-default-features --features sync --example market_data
+cargo run --no-default-features --features sync --example positions
 ```
 
 ## Example Categories
@@ -25,8 +25,9 @@ cargo run --features async --example async_positions
 ### Market Data
 - `market_data` / `async_market_data` - Real-time quotes
 - `historical_data` / `async_historical_data` - Historical bars
+- `historical_ticks_between` / `async_historical_ticks_between` - Every historical tick in a range, or the latest N, paged
 - `tick_by_tick_*` - Tick-by-tick data streams
-- `realtime_bars` / `async_realtime_bars` - 5-second bars
+- `stream_bars` / `async_realtime_bars` - 5-second bars
 
 ### Account & Portfolio
 - `positions` / `async_positions` - Current positions
@@ -35,8 +36,8 @@ cargo run --features async --example async_positions
 
 ### Orders & Execution
 - `place_order` / `async_place_order` - Submit orders
-- `order_management` / `async_order_management` - Modify/cancel orders
-- `executions` / `async_executions` - Execution reports
+- `cancel_orders` - Cancel orders
+- `executions` - Execution reports
 
 ### Options
 - `option_chain` / `async_option_chain` - Option contracts
@@ -50,7 +51,7 @@ cargo run --features async --example async_positions
 
 ### Basic Structure (Sync)
 ```rust
-use ibapi::Client;
+use ibapi::client::blocking::Client;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect
@@ -89,13 +90,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```rust
 let subscription = client.market_data(&contract).subscribe()?;
 
-for update in subscription.timeout_iter(Duration::from_secs(30)) {
+for update in subscription.timeout_iter_data(Duration::from_secs(30)) {
     match update? {
-        MarketData::Price(price) => {
-            println!("Price: {}", price);
+        TickTypes::Price(price) => {
+            println!("Price: {:?}", price);
         },
-        MarketData::Size(size) => {
-            println!("Size: {}", size);
+        TickTypes::Size(size) => {
+            println!("Size: {:?}", size);
         },
         _ => {}
     }
@@ -105,20 +106,22 @@ for update in subscription.timeout_iter(Duration::from_secs(30)) {
 ### Handling Subscriptions (Async)
 ```rust
 use futures::StreamExt;
+use ibapi::subscriptions::SubscriptionItemStreamExt;
 use tokio::time::timeout;
 
-let mut subscription = client.market_data(&contract).subscribe().await?;
+let subscription = client.market_data(&contract).subscribe().await?;
+let mut data = subscription.filter_data();
 
 while let Ok(Some(update)) = timeout(
     Duration::from_secs(30),
-    subscription.next()
+    data.next()
 ).await {
     match update? {
-        MarketData::Price(price) => {
-            println!("Price: {}", price);
+        TickTypes::Price(price) => {
+            println!("Price: {:?}", price);
         },
-        MarketData::Size(size) => {
-            println!("Size: {}", size);
+        TickTypes::Size(size) => {
+            println!("Size: {:?}", size);
         },
         _ => {}
     }
@@ -142,18 +145,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Contract Creation
 ```rust
-use ibapi::contracts::{Contract, ContractMonth, OptionRight};
+use ibapi::contracts::{Contract, ContractMonth, ExpirationDate, OptionRight};
 
 // Stock — `.build()` finalises the typestate builder
 let stock = Contract::stock("AAPL").build();
 
-// Future — `.expires_in(ContractMonth::new(...))` or `.front_month()`
+// Future — `.expires_in(ContractMonth::new(...))` or `.next_quarter()`
 let future = Contract::futures("ES")
-    .expires_in(ContractMonth::new(2023, 12))
+    .expires_in(ContractMonth::new(2023, 12)?)
     .build();
 
 // Option — the loose-typed constructor returns a Contract directly
-let option = Contract::option("AAPL", "20240119", 150.0, OptionRight::Call);
+let option = Contract::option("AAPL", ExpirationDate::new(2024, 1, 19)?, 150.0, OptionRight::Call);
 
 // Forex
 let forex = Contract::forex("EUR", "USD").build();
@@ -164,27 +167,46 @@ let forex = Contract::forex("EUR", "USD").build();
 ### Enable Logging
 ```bash
 # Basic info
-RUST_LOG=info cargo run --features sync --example market_data
+RUST_LOG=info cargo run --no-default-features --features sync --example market_data
 
 # Debug messages
-RUST_LOG=debug cargo run --features sync --example market_data
+RUST_LOG=debug cargo run --no-default-features --features sync --example market_data
 
 # Trace everything
-RUST_LOG=trace cargo run --features sync --example market_data
+RUST_LOG=trace cargo run --no-default-features --features sync --example market_data
 
 # Module-specific
-RUST_LOG=ibapi::transport=debug cargo run --features sync --example market_data
+RUST_LOG=ibapi::transport=debug cargo run --no-default-features --features sync --example market_data
 ```
 
 ### Record Messages
 ```bash
-# Save all TWS communication
-IBAPI_RECORDING_DIR=/tmp/tws-messages cargo run --features sync --example market_data
+# Save all TWS communication, one file per message
+IBAPI_RECORDING_DIR=/tmp/tws-messages cargo run --no-default-features --features sync --example market_data
 
-# Files created:
-# /tmp/tws-messages/requests_20240315_143022.txt
-# /tmp/tws-messages/responses_20240315_143022.txt
+# Files created, under a per-run timestamped subdirectory:
+# /tmp/tws-messages/2024-03-15-14-30-0/0000-request.msg
+# /tmp/tws-messages/2024-03-15-14-30-0/0001-response.msg
 ```
+
+### Capture the Raw Wire
+
+Responses above are recorded *after* parsing, so they carry no length prefixes.
+When the framing itself is suspect, tap the socket instead:
+
+```bash
+IBAPI_RAW_CAPTURE_DIR=/tmp/tws-raw cargo run --no-default-features --features sync --example market_data
+
+# The inbound stream byte for byte, plus a per-frame index:
+# /tmp/tws-raw/2024-03-15-14-30-0-inbound-000.bin
+# /tmp/tws-raw/2024-03-15-14-30-0-inbound-000.idx
+
+cargo run --example replay_raw_capture -- /tmp/tws-raw/*-inbound-000.bin
+```
+
+See [Troubleshooting](troubleshooting.md#capture-the-raw-wire-framing-problems)
+for what the output means. Captures are unredacted — they hold account ids,
+positions, and orders.
 
 ## Adding New Examples
 

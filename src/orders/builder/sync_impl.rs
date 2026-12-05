@@ -1,130 +1,166 @@
-use super::order_builder::{BracketOrderBuilder, OrderBuilder};
-use super::types::{BracketOrderIds, OrderId};
+use super::order_builder::{AttachedOrdersBuilder, BracketOrderBuilder, ClientBound, OrderBuilder};
+use super::types::{AttachedOrderIds, BracketOrderIds};
 use crate::client::sync::Client;
-use crate::contracts::Contract;
 use crate::errors::Error;
-#[cfg(test)]
-mod tests;
-
-impl<'a> OrderBuilder<'a, Client> {
+use crate::orders::{Action, OrderType};
+impl OrderBuilder<ClientBound<'_, Client>, Action, OrderType> {
     /// Submit the order synchronously
     /// Returns the order ID assigned to the submitted order
-    pub fn submit(self) -> Result<OrderId, Error> {
-        let client = self.client;
-        let contract = self.contract;
-        let order_id = client.next_order_id();
-        let order = self.build()?;
-        client.submit_order(order_id, contract, &order)?;
-        Ok(OrderId::new(order_id))
-    }
-
-    /// Build the order and return it without submitting
-    /// Useful for batch operations or custom submission logic
-    pub fn build_order(self) -> Result<crate::orders::Order, Error> {
-        self.build().map_err(Into::into)
-    }
-
-    /// Analyze order for margin/commission (what-if)
-    pub fn analyze(mut self) -> Result<crate::orders::OrderState, Error> {
-        self.what_if = true;
-        let client = self.client;
-        let contract = self.contract;
-        let order_id = client.next_order_id();
-        let order = self.build()?;
-
-        // Submit what-if order and get the response
-        let responses = client.place_order(order_id, contract, &order)?;
-
-        // Look for the order state in the responses
-        for response in responses.iter_data() {
-            if let Ok(crate::orders::PlaceOrder::OpenOrder(order_data)) = response {
-                if order_data.order_id == order_id {
-                    return Ok(order_data.order_state);
-                }
-            }
-        }
-
-        Err(Error::UnexpectedEndOfStream)
-    }
-}
-
-impl<'a> BracketOrderBuilder<'a, Client> {
-    /// Submit bracket orders synchronously
-    /// Returns BracketOrderIds containing all three order IDs
-    pub fn submit_all(self) -> Result<BracketOrderIds, Error> {
-        let client = self.parent_builder.client;
-        let contract = self.parent_builder.contract;
-        let orders = self.build()?;
-
-        // Reserve all order IDs upfront to prevent collisions
-        let parent_id = client.next_order_id();
-        let tp_id = client.next_order_id();
-        let sl_id = client.next_order_id();
-        let reserved_ids = [parent_id, tp_id, sl_id];
-
-        for (i, mut order) in orders.into_iter().enumerate() {
-            let order_id = reserved_ids[i];
-            order.order_id = order_id;
-
-            // Update parent_id for child orders
-            if i > 0 {
-                order.parent_id = parent_id;
-            }
-
-            // Only transmit the last order
-            if i == 2 {
-                order.transmit = true;
-            }
-
-            client.submit_order(order_id, contract, &order)?;
-        }
-
-        Ok(BracketOrderIds::new(parent_id, tp_id, sl_id))
-    }
-}
-
-/// Extension trait for submitting multiple OCA orders
-impl Client {
-    /// Submit multiple OCA (One-Cancels-All) orders
     ///
-    /// When one order in the group is filled, all others are automatically cancelled.
+    /// # Errors
+    /// [`Error::Validation`] if the builder's inputs fail validation, before anything is sent;
+    /// [`Error::InvalidArgument`] for a required input the typestate can't see (see
+    /// [`OrderBuilder::build`]); [`Error::OrderIdInRequestRange`] if the client's next order id
+    /// has reached 1,500,000,000 (reserved for request ids).
     ///
-    /// # Example
+    /// # Examples
+    ///
     /// ```no_run
     /// use ibapi::client::blocking::Client;
     /// use ibapi::contracts::Contract;
     ///
     /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
-    ///
-    /// let contract1 = Contract::stock("AAPL").build();
-    /// let contract2 = Contract::stock("MSFT").build();
-    ///
-    /// let order1 = client.order(&contract1)
+    /// let contract = Contract::stock("AAPL").build();
+    /// let order_id = client
+    ///     .order(&contract)
     ///     .buy(100)
-    ///     .limit(50.0)
-    ///     .oca_group("MyOCA", 1)
-    ///     .build_order().expect("order build failed");
-    ///     
-    /// let order2 = client.order(&contract2)
-    ///     .buy(100)
-    ///     .limit(45.0)
-    ///     .oca_group("MyOCA", 1)
-    ///     .build_order().expect("order build failed");
-    ///
-    /// let order_ids = client.submit_oca_orders(
-    ///     vec![(contract1, order1), (contract2, order2)]
-    /// ).expect("OCA submission failed");
+    ///     .limit(150.0)
+    ///     .submit()
+    ///     .expect("submit failed");
+    /// println!("submitted order {order_id}");
     /// ```
-    pub fn submit_oca_orders(&self, orders: Vec<(Contract, crate::orders::Order)>) -> Result<Vec<OrderId>, Error> {
-        let mut order_ids = Vec::new();
+    pub fn submit(self) -> Result<i32, Error> {
+        let ClientBound { client, contract } = self.target;
+        let order_id = client.next_order_id();
+        let order = self.build()?;
+        client.submit_order(order_id, contract, &order)?;
+        Ok(order_id)
+    }
 
-        for (contract, mut order) in orders.into_iter() {
-            let order_id = self.next_order_id();
-            order.order_id = order_id;
-            order_ids.push(OrderId::new(order_id));
-            self.submit_order(order_id, &contract, &order)?;
-        }
+    /// Analyze the order for margin and commission (what-if): TWS evaluates it without placing it.
+    ///
+    /// Returns the order state that carries the margins and commission. TWS answers some orders
+    /// (live: US stock limit orders outside regular trading hours, TWS server 223) with a
+    /// warning-only frame first; the returned state keeps that frame's
+    /// [`warning_text`](crate::orders::OrderState::warning_text). If nothing follows that frame
+    /// within the one-shot timeout, it is the answer
+    /// (`docs/wire-facts/orders.md#what-if-answer-frames`). For an order built
+    /// elsewhere, use [`Client::analyze_order`].
+    ///
+    /// # Errors
+    /// [`Error::Validation`] if the builder's inputs fail validation, or
+    /// [`Error::InvalidArgument`] for a required input the typestate cannot validate (see
+    /// [`OrderBuilder::build`]), before anything is sent;
+    /// [`Error::OrderIdInRequestRange`] if the client's next order id has reached 1,500,000,000
+    /// (reserved for request ids); the error TWS returns if it rejects the what-if order,
+    /// including the 201 for an order the account's margin cannot carry;
+    /// [`Error::UnexpectedEndOfStream`] if the reply ends without the order's state;
+    /// [`Error::Timeout`] if neither the state nor a warning-only frame has come within the
+    /// client's one-shot timeout (30 s unless set), as for [`Client::analyze_order`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("AAPL").build();
+    /// let state = client.order(&contract).buy(100).limit(150.0).analyze().expect("analyze failed");
+    /// println!(
+    ///     "initial margin {:?} -> {:?}, commission {:?} {}",
+    ///     state.initial_margin_before, state.initial_margin_after, state.commission_and_fees, state.commission_and_fees_currency
+    /// );
+    /// ```
+    pub fn analyze(self) -> Result<crate::orders::OrderState, Error> {
+        let ClientBound { client, contract } = self.target;
+        let order = self.build()?;
+        client.analyze_order(client.next_order_id(), contract, &order)
+    }
+}
 
-        Ok(order_ids)
+impl BracketOrderBuilder<'_, Client, OrderType, f64, f64> {
+    /// Submit bracket orders synchronously
+    /// Returns BracketOrderIds containing all three order IDs
+    ///
+    /// # Errors
+    /// [`Error::Validation`] if the builder's inputs fail validation, before anything is sent;
+    /// [`Error::InvalidArgument`] for a required input the typestate can't see (see
+    /// [`OrderBuilder::build`]); [`Error::OrderIdInRequestRange`] if an allocated id reaches
+    /// 1,500,000,000 (reserved for request ids); [`Error::ServerVersion`] if the order sets a
+    /// field the connected server doesn't support. None of these sends anything: all three
+    /// orders are checked and encoded before the first is sent.
+    ///
+    /// Only a transport error stops partway, and returns [`Error::OrdersPartiallySent`] with the
+    /// ids of the legs that may be at TWS. A parent and take-profit sent before the stop-loss are
+    /// held there (they transmit with it). After a reconnect with the same client id TWS still
+    /// holds them without listing them in `open_orders`, so cancel them with `cancel_order` and
+    /// the error's `sent` ids (live: 2026-11-27, paper Gateway, server 226). If the parent's send
+    /// is refused while the client reconnects, nothing was sent, and the error is
+    /// [`Error::Reconnecting`].
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("AAPL").build();
+    /// let ids = client
+    ///     .order(&contract)
+    ///     .buy(100)
+    ///     .bracket()
+    ///     .entry_limit(150.0)
+    ///     .take_profit(160.0)
+    ///     .stop_loss(145.0)
+    ///     .submit_all()
+    ///     .expect("submit_all failed");
+    /// println!("parent {} take-profit {} stop-loss {}", ids.parent, ids.take_profit, ids.stop_loss);
+    /// ```
+    pub fn submit_all(self) -> Result<BracketOrderIds, Error> {
+        let ClientBound { client, contract } = self.parent_builder.target;
+        let (orders, ids) = self.build_with_ids(|| client.next_order_id())?;
+        client.submit_orders(orders.iter().map(|order| (order.order_id, contract, order)))?;
+        Ok(ids)
+    }
+}
+
+impl AttachedOrdersBuilder<'_, Client> {
+    /// Submit the order with its preset children synchronously.
+    ///
+    /// Allocates the parent id, then one id per requested child, and sends a single
+    /// place-order request. Fire-and-forget: whether TWS attached the children shows up only
+    /// on the order update stream — see [`Order::preset_stop_loss_order_id`](crate::orders::Order::preset_stop_loss_order_id).
+    ///
+    /// # Errors
+    /// [`Error::Validation`] if the builder's inputs fail validation, before anything is sent;
+    /// [`Error::InvalidArgument`] for a required input the typestate can't see (see
+    /// [`OrderBuilder::build`]); [`Error::OrderIdInRequestRange`] if the client's next order id
+    /// has reached 1,500,000,000 (reserved for request ids).
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use ibapi::client::blocking::Client;
+    /// use ibapi::contracts::Contract;
+    ///
+    /// let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
+    /// let contract = Contract::stock("AAPL").build();
+    /// let ids = client
+    ///     .order(&contract)
+    ///     .buy(100)
+    ///     .limit(150.0)
+    ///     .preset_stop_loss()
+    ///     .preset_profit_taker()
+    ///     .submit()
+    ///     .expect("submit failed");
+    /// println!("parent {} stop-loss {:?} profit-taker {:?}", ids.parent, ids.stop_loss, ids.profit_taker);
+    /// ```
+    pub fn submit(self) -> Result<AttachedOrderIds, Error> {
+        let ClientBound { client, contract } = self.parent_builder.target;
+        let (order, ids) = self.build_with_ids(|| client.next_order_id())?;
+        client.submit_order(order.order_id, contract, &order)?;
+        Ok(ids)
     }
 }

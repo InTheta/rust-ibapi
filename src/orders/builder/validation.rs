@@ -1,9 +1,14 @@
-use super::types::ValidationError;
+use super::types::BracketPrices;
+use crate::builder::ValidationError;
 use crate::orders::Action;
 
 /// Validates bracket order prices
-pub fn validate_bracket_prices(action: Option<&Action>, entry: f64, take_profit: f64, stop_loss: f64) -> Result<(), ValidationError> {
-    let action = action.ok_or(ValidationError::MissingRequiredField("action"))?;
+pub(crate) fn validate_bracket_prices(action: &Action, prices: &BracketPrices) -> Result<(), ValidationError> {
+    let BracketPrices {
+        entry,
+        take_profit,
+        stop_loss,
+    } = *prices;
 
     match action {
         Action::Buy => {
@@ -55,4 +60,5 @@ pub fn validate_stop_price(action: &Action, stop_price: f64, current_price: Opti
 }
 
 #[cfg(test)]
+#[path = "validation_tests.rs"]
 mod tests;

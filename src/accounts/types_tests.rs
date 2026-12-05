@@ -4,13 +4,13 @@ mod account_id {
     use super::*;
 
     #[test]
-    fn test_new() {
+    fn new() {
         let id = AccountId("U123456".to_string());
         assert_eq!(id.0, "U123456");
     }
 
     #[test]
-    fn test_deref() {
+    fn deref() {
         let id = AccountId("U123456".to_string());
         assert_eq!(&*id, "U123456");
         assert_eq!(id.len(), 7);
@@ -18,38 +18,58 @@ mod account_id {
     }
 
     #[test]
-    fn test_display() {
+    fn display() {
         let id = AccountId("U123456".to_string());
         assert_eq!(format!("{}", id), "U123456");
     }
 
     #[test]
-    fn test_from_string() {
+    fn from_string() {
         let id = AccountId::from("U123456".to_string());
         assert_eq!(id.0, "U123456");
     }
 
     #[test]
-    fn test_from_str() {
+    fn from_str() {
         let id = AccountId::from("U123456");
         assert_eq!(id.0, "U123456");
     }
 
     #[test]
-    fn test_empty_account_id() {
+    fn from_string_ref() {
+        let account = "U123456".to_string();
+        let id = AccountId::from(&account);
+        assert_eq!(id.0, "U123456");
+    }
+
+    #[test]
+    fn from_account_id_ref() {
+        let account = AccountId::from("U123456");
+        let id = AccountId::from(&account);
+        assert_eq!(id, account);
+    }
+
+    #[test]
+    fn into_string() {
+        let raw: String = AccountId::from("U123456").into();
+        assert_eq!(raw, "U123456");
+    }
+
+    #[test]
+    fn empty_account_id() {
         let id = AccountId::from("");
         assert_eq!(id.0, "");
         assert_eq!(id.len(), 0);
     }
 
     #[test]
-    fn test_special_characters() {
+    fn special_characters() {
         let id = AccountId::from("U-123_456.789");
         assert_eq!(id.0, "U-123_456.789");
     }
 
     #[test]
-    fn test_equality() {
+    fn equality() {
         let id1 = AccountId::from("U123456");
         let id2 = AccountId::from("U123456");
         let id3 = AccountId::from("U654321");
@@ -59,7 +79,7 @@ mod account_id {
     }
 
     #[test]
-    fn test_hash() {
+    fn hash() {
         use std::collections::HashSet;
 
         let mut set = HashSet::new();
@@ -77,13 +97,13 @@ mod model_code {
     use super::*;
 
     #[test]
-    fn test_new() {
+    fn new() {
         let code = ModelCode("MODEL1".to_string());
         assert_eq!(code.0, "MODEL1");
     }
 
     #[test]
-    fn test_deref() {
+    fn deref() {
         let code = ModelCode("MODEL1".to_string());
         assert_eq!(&*code, "MODEL1");
         assert_eq!(code.len(), 6);
@@ -91,32 +111,50 @@ mod model_code {
     }
 
     #[test]
-    fn test_display() {
+    fn display() {
         let code = ModelCode("MODEL1".to_string());
         assert_eq!(format!("{}", code), "MODEL1");
     }
 
     #[test]
-    fn test_from_string() {
+    fn from_string() {
         let code = ModelCode::from("MODEL1".to_string());
         assert_eq!(code.0, "MODEL1");
     }
 
     #[test]
-    fn test_from_str() {
+    fn from_str() {
         let code = ModelCode::from("MODEL1");
         assert_eq!(code.0, "MODEL1");
     }
 
     #[test]
-    fn test_empty_model_code() {
+    fn from_string_ref() {
+        let raw = "MODEL1".to_string();
+        assert_eq!(ModelCode::from(&raw).0, "MODEL1");
+    }
+
+    #[test]
+    fn from_model_code_ref() {
+        let code = ModelCode::from("MODEL1");
+        assert_eq!(ModelCode::from(&code), code);
+    }
+
+    #[test]
+    fn into_string() {
+        let raw: String = ModelCode::from("MODEL1").into();
+        assert_eq!(raw, "MODEL1");
+    }
+
+    #[test]
+    fn empty_model_code() {
         let code = ModelCode::from("");
         assert_eq!(code.0, "");
         assert!(code.is_empty());
     }
 
     #[test]
-    fn test_equality() {
+    fn equality() {
         let code1 = ModelCode::from("MODEL1");
         let code2 = ModelCode::from("MODEL1");
         let code3 = ModelCode::from("MODEL2");
@@ -126,7 +164,7 @@ mod model_code {
     }
 
     #[test]
-    fn test_hash() {
+    fn hash() {
         use std::collections::HashSet;
 
         let mut set = HashSet::new();
@@ -138,115 +176,35 @@ mod model_code {
     }
 }
 
-mod contract_id {
-    use super::*;
-
-    #[test]
-    fn test_new() {
-        let id = ContractId(12345);
-        assert_eq!(id.0, 12345);
-    }
-
-    #[test]
-    fn test_value() {
-        let id = ContractId(12345);
-        assert_eq!(id.value(), 12345);
-    }
-
-    #[test]
-    fn test_display() {
-        let id = ContractId(12345);
-        assert_eq!(format!("{}", id), "12345");
-    }
-
-    #[test]
-    fn test_from_i32() {
-        let id = ContractId::from(12345);
-        assert_eq!(id.0, 12345);
-    }
-
-    #[test]
-    fn test_zero_contract_id() {
-        let id = ContractId(0);
-        assert_eq!(id.value(), 0);
-        assert_eq!(format!("{}", id), "0");
-    }
-
-    #[test]
-    fn test_negative_contract_id() {
-        let id = ContractId(-1);
-        assert_eq!(id.value(), -1);
-        assert_eq!(format!("{}", id), "-1");
-    }
-
-    #[test]
-    fn test_max_contract_id() {
-        let id = ContractId(i32::MAX);
-        assert_eq!(id.value(), i32::MAX);
-        assert_eq!(format!("{}", id), i32::MAX.to_string());
-    }
-
-    #[test]
-    fn test_equality() {
-        let id1 = ContractId(12345);
-        let id2 = ContractId(12345);
-        let id3 = ContractId(54321);
-
-        assert_eq!(id1, id2);
-        assert_ne!(id1, id3);
-    }
-
-    #[test]
-    fn test_copy() {
-        let id1 = ContractId(12345);
-        let id2 = id1; // Copy
-        assert_eq!(id1, id2);
-        assert_eq!(id1.value(), 12345);
-        assert_eq!(id2.value(), 12345);
-    }
-
-    #[test]
-    fn test_hash() {
-        use std::collections::HashSet;
-
-        let mut set = HashSet::new();
-        set.insert(ContractId(12345));
-        set.insert(ContractId(12345));
-        set.insert(ContractId(54321));
-
-        assert_eq!(set.len(), 2);
-    }
-}
-
 mod account_group {
     use super::*;
 
     #[test]
-    fn test_new() {
+    fn new() {
         let group = AccountGroup("All".to_string());
         assert_eq!(group.0, "All");
     }
 
     #[test]
-    fn test_as_str() {
+    fn as_str() {
         let group = AccountGroup("All".to_string());
         assert_eq!(group.as_str(), "All");
     }
 
     #[test]
-    fn test_display() {
+    fn display() {
         let group = AccountGroup("All".to_string());
         assert_eq!(format!("{}", group), "All");
     }
 
     #[test]
-    fn test_from_str() {
+    fn from_str() {
         let group = AccountGroup::from("All");
         assert_eq!(group.0, "All");
     }
 
     #[test]
-    fn test_from_string() {
+    fn from_string() {
         let owned_string = "All".to_string();
         let group = AccountGroup::from(owned_string.clone());
         assert_eq!(group.0, "All");
@@ -255,19 +213,45 @@ mod account_group {
     }
 
     #[test]
-    fn test_empty_group() {
+    fn from_string_ref() {
+        let owned_string = "All".to_string();
+        let group = AccountGroup::from(&owned_string);
+        assert_eq!(group.0, "All");
+    }
+
+    #[test]
+    fn from_account_group_ref() {
+        let group = AccountGroup::from("All");
+        assert_eq!(AccountGroup::from(&group), group);
+    }
+
+    #[test]
+    fn into_string() {
+        let raw: String = AccountGroup::from("All").into();
+        assert_eq!(raw, "All");
+    }
+
+    #[test]
+    fn deref() {
+        let group = AccountGroup::from("All");
+        assert_eq!(&*group, "All");
+        assert_eq!(group.len(), 3);
+    }
+
+    #[test]
+    fn empty_group() {
         let group = AccountGroup::from("");
         assert_eq!(group.as_str(), "");
     }
 
     #[test]
-    fn test_special_group_names() {
+    fn special_group_names() {
         let group = AccountGroup::from("Group-1_Test.2024");
         assert_eq!(group.as_str(), "Group-1_Test.2024");
     }
 
     #[test]
-    fn test_equality() {
+    fn equality() {
         let group1 = AccountGroup::from("All");
         let group2 = AccountGroup::from("All");
         let group3 = AccountGroup::from("Group1");
@@ -278,32 +262,28 @@ mod account_group {
 }
 
 #[test]
-fn test_types_are_send_sync() {
+fn types_are_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
 
     assert_send_sync::<AccountId>();
     assert_send_sync::<ModelCode>();
-    assert_send_sync::<ContractId>();
     assert_send_sync::<AccountGroup>();
 }
 
 #[test]
-fn test_types_are_clone() {
+fn types_are_clone() {
     let account_id = AccountId("U123".to_string());
     let _ = account_id.clone();
 
     let model_code = ModelCode("MODEL".to_string());
     let _ = model_code.clone();
 
-    let contract_id = ContractId(123);
-    let _ = contract_id;
-
     let account_group = AccountGroup("All".to_string());
     let _ = account_group.clone();
 }
 
 #[test]
-fn test_types_are_debug() {
+fn types_are_debug() {
     let account_id = AccountId("U123".to_string());
     let debug_str = format!("{:?}", account_id);
     assert!(debug_str.contains("AccountId"));
@@ -314,11 +294,6 @@ fn test_types_are_debug() {
     assert!(debug_str.contains("ModelCode"));
     assert!(debug_str.contains("MODEL"));
 
-    let contract_id = ContractId(123);
-    let debug_str = format!("{:?}", contract_id);
-    assert!(debug_str.contains("ContractId"));
-    assert!(debug_str.contains("123"));
-
     let account_group = AccountGroup("All".to_string());
     let debug_str = format!("{:?}", account_group);
     assert!(debug_str.contains("AccountGroup"));
@@ -326,7 +301,7 @@ fn test_types_are_debug() {
 }
 
 #[test]
-fn test_account_id_string_operations() {
+fn account_id_string_operations() {
     let id = AccountId::from("U123456");
 
     // Test various string operations via Deref
@@ -337,7 +312,7 @@ fn test_account_id_string_operations() {
 }
 
 #[test]
-fn test_model_code_string_operations() {
+fn model_code_string_operations() {
     let code = ModelCode::from("model_test");
 
     // Test various string operations via Deref
@@ -345,4 +320,36 @@ fn test_model_code_string_operations() {
     assert!(code.starts_with("model"));
     assert!(code.ends_with("test"));
     assert_eq!(code.split('_').count(), 2);
+}
+
+fn bare_string_round_trip<T>(value: T) -> (String, T)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let json = serde_json::to_string(&value).unwrap();
+    let back = serde_json::from_str(&json).unwrap();
+    (json, back)
+}
+
+#[test]
+fn ids_serialize_as_bare_strings() {
+    let cases: [(&str, String, String); 3] = [
+        ("AccountId", {
+            let (json, back) = bare_string_round_trip(AccountId::from("DU123"));
+            (json, back.0)
+        }),
+        ("ModelCode", {
+            let (json, back) = bare_string_round_trip(ModelCode::from("DU123"));
+            (json, back.0)
+        }),
+        ("AccountGroup", {
+            let (json, back) = bare_string_round_trip(AccountGroup::from("DU123"));
+            (json, back.0)
+        }),
+    ]
+    .map(|(name, (json, back))| (name, json, back));
+    for (name, json, back) in cases {
+        assert_eq!(json, "\"DU123\"", "{name}");
+        assert_eq!(back, "DU123", "{name}");
+    }
 }

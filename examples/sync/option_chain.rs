@@ -3,7 +3,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --features sync --example option_chain
+//! cargo run --no-default-features --features sync --example option_chain
 //! ```
 
 use ibapi::client::blocking::Client;
@@ -16,16 +16,17 @@ fn main() {
 
     let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
 
-    let symbol = "AAPL";
-    let exchange = ""; // all exchanges
-    let security_type = SecurityType::Stock;
-    let contract_id = 265598;
-
+    // One OptionChain per exchange listing AAPL options. The contract id is the
+    // underlying's and is required. Futures options use `futures_option_chain`.
     let subscription = client
-        .option_chain(symbol, exchange, security_type, contract_id)
+        .option_chain("AAPL", SecurityType::Stock, 265598)
+        .subscribe()
         .expect("request option chain failed!");
 
-    for option_chain in &subscription {
-        println!("{option_chain:?}")
+    for option_chain in subscription.iter_data() {
+        match option_chain {
+            Ok(option_chain) => println!("{option_chain:?}"),
+            Err(e) => eprintln!("error: {e}"),
+        }
     }
 }

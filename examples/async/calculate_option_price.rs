@@ -10,7 +10,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::connect("127.0.0.1:4002", 100).await?;
 
     // Create an option contract — AAPL Call $150 expiring 2025-01-17
-    let contract = Contract::call("AAPL").strike(150.0).expires_on(2025, 1, 17).build();
+    let contract = Contract::call("AAPL").strike(150.0).expires_on(2025, 1, 17).build()?;
 
     // Calculate option price given volatility and underlying price
     let volatility = 0.25; // 25% implied volatility
@@ -20,9 +20,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "Contract: {} {} {} @ {}",
         contract.symbol,
-        contract.last_trade_date_or_contract_month,
+        contract
+            .last_trade_date_or_contract_month
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default(),
         contract.right.map_or("", |r| r.as_str()),
-        contract.strike
+        contract.strike.expect("option has a strike")
     );
     println!("Volatility: {:.1}%", volatility * 100.0);
     println!("Underlying Price: ${underlying_price:.2}");

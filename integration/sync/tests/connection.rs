@@ -1,20 +1,19 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ibapi::client::blocking::Client;
-use ibapi::StartupMessage;
-use ibapi_test::{rate_limit, ClientId};
+use ibapi::notices::NoticeEvent;
+use ibapi::{Error, StartupMessage};
+use ibapi_integration_sync::{client_builder, connect};
+use ibapi_test::ClientId;
 
 #[test]
 fn connect_to_gateway() {
     let client_id = ClientId::get();
-    rate_limit();
-    let client = Client::connect("127.0.0.1:4002", client_id.id()).expect("connection failed");
+    let client = connect(&client_id);
 
     assert!(client.server_version() > 0);
     assert!(client.connection_time().is_some());
 
-    rate_limit();
     let time = client.server_time().expect("failed to get server time");
     assert!(time.year() >= 2025);
 }
@@ -25,14 +24,11 @@ fn builder_startup_callback_fires_during_handshake() {
     let count = Arc::new(Mutex::new(0_usize));
     let count_clone = count.clone();
 
-    rate_limit();
-    let client = Client::builder()
-        .address("127.0.0.1:4002")
-        .client_id(client_id.id())
+    let client = client_builder(&client_id)
         .startup_callback(move |msg| {
             // Sanity-check the typed payload — should match one of the known variants.
             if let StartupMessage::OpenOrder(ref o) = msg {
-                assert!(o.order_id >= 0);
+                assert!(o.order.order_id >= 0);
             }
             *count_clone.lock().unwrap() += 1;
         })
@@ -47,13 +43,7 @@ fn builder_startup_callback_fires_during_handshake() {
 fn builder_tcp_no_delay_round_trips() {
     let client_id = ClientId::get();
 
-    rate_limit();
-    let client = Client::builder()
-        .address("127.0.0.1:4002")
-        .client_id(client_id.id())
-        .tcp_no_delay(true)
-        .connect()
-        .expect("connection failed");
+    let client = client_builder(&client_id).tcp_no_delay(true).connect().expect("connection failed");
 
     assert!(client.server_version() > 0);
 }
@@ -65,12 +55,7 @@ fn builder_tcp_no_delay_round_trips() {
 fn builder_notice_stream_receives_handshake_notices() {
     let client_id = ClientId::get();
 
-    rate_limit();
-    let (_client, notices) = Client::builder()
-        .address("127.0.0.1:4002")
-        .client_id(client_id.id())
-        .connect_with_notice_stream()
-        .expect("connection failed");
+    let (_client, notices) = client_builder(&client_id).connect_with_notice_stream().expect("connection failed");
 
     // Collect every notice that arrives within a short window — handshake
     // notices land within milliseconds, so 250ms is generous.
@@ -78,7 +63,8 @@ fn builder_notice_stream_receives_handshake_notices() {
     let mut codes = Vec::new();
     while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
         match notices.next_timeout(remaining) {
-            Some(n) => codes.push(n.code),
+            Some(NoticeEvent::Notice(n)) => codes.push(n.code),
+            Some(_) => {}
             None => break,
         }
     }
@@ -104,19 +90,16 @@ fn builder_notice_stream_survives_reconnect() {
     let captured: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
     let captured_clone = captured.clone();
 
-    rate_limit();
-    let (_client, notices) = Client::builder()
-        .address("127.0.0.1:4002")
-        .client_id(client_id.id())
-        .connect_with_notice_stream()
-        .expect("connection failed");
+    let (_client, notices) = client_builder(&client_id).connect_with_notice_stream().expect("connection failed");
 
     // Drain on a worker thread — broadcaster lives on Connection, so the
     // stream survives gateway flaps.
     std::thread::spawn(move || {
-        for n in notices.iter() {
-            eprintln!("[notice] code={} {}", n.code, n.message);
-            captured_clone.lock().unwrap().push(n.code);
+        for event in notices.iter() {
+            eprintln!("[event] {event}");
+            if let NoticeEvent::Notice(n) = event {
+                captured_clone.lock().unwrap().push(n.code);
+            }
         }
     });
 
@@ -128,4 +111,77 @@ fn builder_notice_stream_survives_reconnect() {
         captured.lock().unwrap().len(),
         captured.lock().unwrap()
     );
+}
+
+/// Issue #871: `disconnect()` must end a blocked `order_update_stream` reader.
+/// The reader thread reports every item it sees and then the end of the
+/// stream; the test fails (rather than hangs) if the end never arrives.
+#[test]
+fn order_update_stream_ends_on_disconnect() {
+    let client_id = ClientId::get();
+
+    let client = connect(&client_id);
+    let updates = client.order_update_stream().expect("order_update_stream failed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Some(item) = updates.next() {
+            let _ = tx.send(Some(format!("{item:?}")));
+        }
+        let _ = tx.send(None);
+    });
+
+    client.disconnect();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(Some(item)) => seen.push(item),
+            Ok(None) => break,
+            Err(_) => panic!("order_update_stream did not end within 5s of disconnect; items seen: {seen:?}"),
+        }
+    }
+
+    assert!(
+        seen.last().is_some_and(|item| item.contains("Shutdown")),
+        "expected the stream to end with Err(Shutdown), items seen: {seen:?}"
+    );
+}
+
+/// Issue #871: after `disconnect()`, `order_update_stream()` is refused
+/// instead of returning a stream nothing will end.
+#[test]
+fn order_update_stream_after_disconnect_fails() {
+    let client_id = ClientId::get();
+
+    let client = connect(&client_id);
+    client.disconnect();
+
+    match client.order_update_stream() {
+        Err(Error::Shutdown) => {}
+        other => panic!("expected Err(Shutdown), got: {:?}", other.map(|_| "stream")),
+    }
+}
+
+/// Issue #871: a notice stream opened after `disconnect()` is already ended,
+/// like the streams the disconnect closed.
+#[test]
+fn notice_stream_after_disconnect_is_ended() {
+    let client_id = ClientId::get();
+
+    let client = connect(&client_id);
+    client.disconnect();
+
+    let notices = client.notice_stream();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(notices.next().map(|event| event.to_string()));
+    });
+    match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(None) => {}
+        Ok(Some(event)) => panic!("unexpected event after disconnect: {event}"),
+        Err(_) => panic!("notice stream did not end within 5s"),
+    }
 }

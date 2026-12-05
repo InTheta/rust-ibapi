@@ -2,6 +2,14 @@
 
 This guide describes all order types supported by rust-ibapi and demonstrates how to create each type using the fluent API.
 
+The examples start from `client.order(&contract)`. To build an `Order` without a client, start from `Order::builder()` instead: the setters are the same, and `build()` returns the `Order` for `place_order` / `submit_order`.
+
+```rust
+use ibapi::orders::Order;
+
+let order = Order::builder().buy(100).limit(150.0).build()?;
+```
+
 ## Table of Contents
 
 - [Basic Order Types](#basic-order-types)
@@ -30,13 +38,22 @@ This guide describes all order types supported by rust-ibapi and demonstrates ho
 - [Pegged Orders](#pegged-orders)
   - [Relative/Pegged-to-Primary](#relativepegged-to-primary)
   - [Passive Relative](#passive-relative)
+  - [Pegged to Market](#pegged-to-market)
+  - [Pegged to Midpoint](#pegged-to-midpoint)
+  - [Pegged to Stock](#pegged-to-stock)
+  - [Pegged to Benchmark](#pegged-to-benchmark)
+  - [IBKRATS Pegs (PEG BEST, PEG MID)](#ibkrats-pegs-peg-best-peg-mid)
 - [Special Order Types](#special-order-types)
   - [Discretionary Order](#discretionary-order)
   - [Sweep to Fill](#sweep-to-fill)
   - [Block Order](#block-order)
+  - [Box Top](#box-top)
+  - [Volatility Order](#volatility-order)
 - [Complex Orders](#complex-orders)
   - [Bracket Orders](#bracket-orders)
+  - [Preset Attached Orders](#preset-attached-orders)
   - [One-Cancels-All (OCA)](#one-cancels-all-oca)
+  - [Custom Linked Orders](#custom-linked-orders)
 - [Algorithmic Orders](#algorithmic-orders)
   - [VWAP](#vwap)
   - [TWAP](#twap)
@@ -129,10 +146,18 @@ let order_id = client.order(&contract)
 A trailing stop adjusts the stop price as the market moves in your favor.
 
 ```rust
-// Trailing stop with 5% trailing amount
+use ibapi::orders::builder::TrailBy;
+
+// Trail 5% behind the market, initial stop at $95
 let order_id = client.order(&contract)
     .sell(100)
-    .trailing_stop(5.0, 95.00)  // 5% trailing, initial stop at $95
+    .trailing_stop(TrailBy::Percent(5.0), 95.00)
+    .submit()?;
+
+// Or trail by a fixed $2.00
+let order_id = client.order(&contract)
+    .sell(100)
+    .trailing_stop(TrailBy::Amount(2.00), 95.00)
     .submit()?;
 ```
 
@@ -143,10 +168,12 @@ let order_id = client.order(&contract)
 A trailing stop that becomes a limit order when triggered.
 
 ```rust
+use ibapi::orders::builder::TrailBy;
+
 // Trailing stop limit with 5% trail and $0.50 limit offset
 let order_id = client.order(&contract)
     .sell(100)
-    .trailing_stop_limit(5.0, 95.00, 0.50)
+    .trailing_stop_limit(TrailBy::Percent(5.0), 95.00, 0.50)
     .submit()?;
 ```
 
@@ -290,6 +317,7 @@ Use `.and_condition()` to require all conditions to be met:
 
 ```rust
 use ibapi::orders::builder::{price, margin, time};
+use time::macros::datetime;
 
 // Buy only when ALL conditions are true:
 // - Price > $150 AND
@@ -300,7 +328,7 @@ let order_id = client.order(&contract)
     .limit(155.0)
     .condition(price(265598, "SMART").greater_than(150.0))
     .and_condition(margin().greater_than(30))
-    .and_condition(time().greater_than("20251230 14:30:00 US/Eastern"))
+    .and_condition(time().greater_than(datetime!(2025-12-30 14:30 -5)))
     .submit()?;
 ```
 
@@ -328,6 +356,7 @@ Combine AND and OR logic for complex strategies:
 
 ```rust
 use ibapi::orders::builder::{price, margin, time, volume};
+use time::macros::datetime;
 
 // Logic: (price > 10 AND margin < 20) OR time > X OR volume > Y
 let order_id = client.order(&contract)
@@ -335,7 +364,7 @@ let order_id = client.order(&contract)
     .market()
     .condition(price(123445, "SMART").greater_than(10.0))
     .and_condition(margin().less_than(20))
-    .or_condition(time().greater_than("20251010 09:30:00 US/Eastern"))
+    .or_condition(time().greater_than(datetime!(2025-10-10 09:30 -4)))
     .or_condition(volume(123445, "SMART").greater_than(10_000_000))
     .submit()?;
 ```
@@ -371,6 +400,7 @@ let condition = price(265598, "SMART")
 - `TriggerMethod::BidAsk` - Current bid or ask price
 - `TriggerMethod::LastOrBidAsk` - Last price or bid/ask if no last price
 - `TriggerMethod::Midpoint` - Mid-point between bid and ask
+- `TriggerMethod::Unknown(code)` - A catch-all in case TWS adds a new trigger method
 
 #### Time Condition
 
@@ -378,19 +408,20 @@ Trigger at or after a specific date/time:
 
 ```rust
 use ibapi::orders::builder::time;
+use time::macros::datetime;
 
 // Trigger after 2:30 PM Eastern on Dec 30, 2025
 let condition = time()
-    .greater_than("20251230 14:30:00 US/Eastern");
+    .greater_than(datetime!(2025-12-30 14:30 -5));
 
 // Trigger before market close
 let condition = time()
-    .less_than("20251230 16:00:00 US/Eastern");
+    .less_than(datetime!(2025-12-30 16:00 -5));
 ```
 
-**Time Format:** `"YYYYMMDD HH:MM:SS TZ"`
-- Example: `"20251230 14:30:00 US/Eastern"`
-- Common timezones: `US/Eastern`, `US/Central`, `UTC`
+**Time:** `greater_than` / `less_than` take a `time::OffsetDateTime`, sent in UTC as
+`"YYYYMMDD HH:MM:SS UTC"` (`datetime!(2025-12-30 14:30 -5)` is sent as `"20251230 19:30:00 UTC"`).
+TWS echoes the condition's `time` as zoned text, such as `"20251230 14:30:00 US/Eastern"`.
 
 #### Margin Condition
 
@@ -415,15 +446,16 @@ let condition = margin().greater_than(50);
 Trigger when a specific contract trades in your account:
 
 ```rust
+use ibapi::contracts::SecurityType;
 use ibapi::orders::builder::execution;
 
 // Trigger when MSFT executes (any fill, any side)
-let condition = execution("MSFT", "STK", "SMART");
+let condition = execution("MSFT", SecurityType::Stock, "SMART");
 ```
 
 **Parameters:**
 - `symbol` - Contract symbol
-- `security_type` - "STK", "OPT", "FUT", etc.
+- `security_type` - a `SecurityType`, e.g. `SecurityType::Stock`
 - `exchange` - Exchange to monitor
 
 **Use case:** Pairs trading - automatically hedge after initial position fills.
@@ -486,6 +518,23 @@ let order_id = client.next_valid_order_id()?;
 client.submit_order(order_id, &contract, &order)?;
 ```
 
+To also evaluate conditions during the OVERNIGHT session, set `include_overnight` and `conditions_include_overnight` (requires server version 226):
+
+```rust
+order.include_overnight = true;
+order.conditions_include_overnight = true;
+```
+
+TWS API 1053.01 deprecates those two in favor of the EARLY session flags. To trade the EARLY pre-session as well as extended hours, route the order to `SMART` and set `include_early`. Add `conditions_include_early` to evaluate its conditions there too. Both require server version 228:
+
+```rust
+order.include_early = true;
+order.conditions_include_early = true;
+```
+
+For a limit order confined to the EARLY pre-session, route the contract to `EARLY` and leave
+`outside_rth` false. See [IBKR's EARLY routing instructions](https://www.interactivebrokers.com/docs/tws-api/doc/orders/place-order).
+
 #### Cancel vs Activate on Condition
 
 By default, orders activate when conditions are met. Set `conditions_cancel_order = true` to reverse this so the condition cancels an unfilled order:
@@ -495,7 +544,7 @@ By default, orders activate when conditions are met. Set `conditions_cancel_orde
 let mut order = client.order(&contract)
     .buy(100)
     .limit(149.0)
-    .condition(time().greater_than("20251230 15:30:00 US/Eastern"))
+    .condition(time().greater_than(datetime!(2025-12-30 15:30 -5)))
     .build()?;
 order.conditions_cancel_order = true;  // Cancel instead of activate
 
@@ -509,12 +558,12 @@ client.submit_order(order_id, &contract, &order)?;
 
 ### Getting Contract IDs
 
-Most conditions require contract IDs. Get them via `contract_details()`:
+Most conditions require contract IDs. Get them via `contract_details(..).fetch()`:
 
 ```rust
-// `contract_details` returns Vec<ContractDetails>; for a single underlying,
+// `contract_details(..).fetch()` returns Vec<ContractDetails>; for a single underlying,
 // take the first row.
-let details = client.contract_details(&Contract::stock("AAPL").build())?
+let details = client.contract_details(&Contract::stock("AAPL").build()).fetch()?
     .into_iter()
     .next()
     .expect("no contract details returned");
@@ -543,7 +592,7 @@ let condition = price(contract_id, "SMART").greater_than(150.0);
 2. **Get contract IDs before trading** - Cache contract IDs to avoid repeated lookups
 3. **Use time conditions for time-limited opportunities** - Automatically cancel stale orders
 4. **Combine price and margin conditions for risk management** - Don't trade when margin is low
-5. **Monitor extended hours carefully** - Use `conditions_ignore_rth()` only when needed
+5. **Monitor extended hours carefully** - Set `Order::conditions_ignore_rth` only when needed
 6. **Keep conditions simple** - Complex logic can be hard to debug
 7. **Use execution conditions for hedging** - Automatically place offsetting trades
 
@@ -551,6 +600,7 @@ let condition = price(contract_id, "SMART").greater_than(150.0);
 
 ```rust
 use ibapi::orders::builder::{price, margin, time, volume};
+use time::macros::datetime;
 
 // Enter position only when:
 // 1. Price is favorable (> $150)
@@ -562,9 +612,9 @@ let order_id = client.order(&contract)
     .limit(151.0)
     .condition(price(265598, "SMART").greater_than(150.0))
     .and_condition(volume(265598, "SMART").greater_than(80_000_000))
-    .and_condition(time().greater_than("20251230 10:00:00 US/Eastern"))
+    .and_condition(time().greater_than(datetime!(2025-12-30 10:00 -5)))
     .and_condition(margin().greater_than(40))
-    .good_till_cancel()
+    .good_till_canceled()
     .submit()?;
 ```
 
@@ -621,13 +671,14 @@ Seeks to fill at the midpoint between bid and ask.
 // Midprice order with price cap at $151.00
 let order_id = client.order(&contract)
     .buy(100)
-    .midprice(Some(151.00))
+    .midprice()
+    .price_cap(151.00)
     .submit()?;
 
 // Midprice order without price cap
 let order_id = client.order(&contract)
     .buy(100)
-    .midprice(None)
+    .midprice()
     .submit()?;
 ```
 
@@ -644,13 +695,14 @@ Seeks more aggressive price than the National Best Bid/Offer (NBBO).
 // Buy with $0.05 more aggressive than best bid, cap at $150.50
 let order_id = client.order(&contract)
     .buy(100)
-    .relative(0.05, Some(150.50))
+    .relative(0.05)
+    .price_cap(150.50)
     .submit()?;
 
 // Without price cap
 let order_id = client.order(&contract)
     .buy(100)
-    .relative(0.05, None)
+    .relative(0.05)
     .submit()?;
 ```
 
@@ -671,6 +723,104 @@ let order_id = client.order(&contract)
 
 **Products:** STK, WAR
 **When to use:** To join the queue with passive pricing.
+
+### Pegged to Market
+
+Pegs to the national best offer minus the offset for a buy, or the national best bid plus the offset for a sell.
+
+```rust
+let order_id = client.order(&contract)
+    .buy(100)
+    .pegged_to_market(0.05)
+    .submit()?;
+```
+
+**Products:** STK
+
+### Pegged to Midpoint
+
+Pegs to the NBBO midpoint, adjusted by the offset, and never beyond the limit price.
+
+```rust
+// Offset $0.01, limit $150.00
+let order_id = client.order(&contract)
+    .buy(100)
+    .pegged_to_midpoint(0.01, 150.00)
+    .submit()?;
+```
+
+**Products:** STK
+
+### Pegged to Stock
+
+An option order whose price moves by delta times the change in the underlying stock price, starting from a starting price. Enter delta as an absolute value: TWS treats it as positive for calls and negative for puts.
+
+```rust
+// Start at $2.10, move 0.5 per $1 in the stock, measured from $150.00;
+// cancel if the stock leaves $140-$160
+let order_id = client.order(&option_contract)
+    .buy(1)
+    .pegged_to_stock(0.5, 2.10)
+    .stock_reference_price(150.00)
+    .stock_range(140.00, 160.00)
+    .submit()?;
+```
+
+Without `stock_reference_price`, the NBBO midpoint when the order is placed is used. Routed to BOX, the order is an Auction Pegged to Stock order and may enter BOX's price improvement auction.
+
+**Products:** OPT
+
+### Pegged to Benchmark
+
+An order whose price tracks a different contract, given by contract id and exchange.
+
+```rust
+// Start at $50.00; move $0.02 for every $0.01 the reference contract moves,
+// while it trades between $48 and $52
+let order_id = client.order(&contract)
+    .buy(100)
+    .pegged_to_benchmark(50.00, 12345, "ISLAND")
+    .pegged_change_amount(0.02)
+    .reference_change_amount(0.01)
+    .stock_reference_price(49.00)
+    .reference_range(48.00, 52.00)
+    .submit()?;
+```
+
+Add `.pegged_change_amount_decrease()` to move the order price opposite the reference contract. `reference_range` and `stock_range` write the same `Order` fields.
+
+### IBKRATS Pegs (PEG BEST, PEG MID)
+
+Pegged orders for IBKR's ATS. Route the contract to `IBKRATS`; the order is not held, which both methods set (TWS leaves an IBKRATS peg `Inactive` without it).
+
+```rust
+use ibapi::orders::builder::{CompeteAgainstBest, MidOffsets};
+
+let contract = Contract::stock("AAPL").on_exchange("IBKRATS").build();
+
+// Improve on the best bid by $0.01, up to $150, against quotes of 200+ shares
+let order_id = client.order(&contract)
+    .buy(100)
+    .peg_best(150.00, CompeteAgainstBest::Offset(0.01))
+    .min_compete_size(200)
+    .submit()?;
+
+// Compete up to the midpoint instead
+let order_id = client.order(&contract)
+    .buy(100)
+    .peg_best(150.00, CompeteAgainstBest::UpToMid(MidOffsets { at_whole: 0.02, at_half: 0.025 }))
+    .submit()?;
+
+// Peg to the midpoint, offset by $0.02 at a whole-penny midpoint and $0.025 at a half-penny one
+let order_id = client.order(&contract)
+    .buy(100)
+    .peg_mid(150.00, MidOffsets { at_whole: 0.02, at_half: 0.025 })
+    .submit()?;
+```
+
+`peg_mid` is the IBKRATS form of PEG MID; [Pegged to Midpoint](#pegged-to-midpoint) is the offset form for other venues. For a plain not-held limit order on IBKRATS, `order_builder::limit_ibkrats`.
+
+**Products:** STK
 
 ## Special Order Types
 
@@ -718,6 +868,35 @@ let order_id = client.order(&option_contract)
 **Requirements:** Minimum 50 contracts
 **When to use:** For large option trades seeking better execution.
 
+### Box Top
+
+Executes as a market order at the best price; any unfilled remainder becomes a limit order at the fill price.
+
+```rust
+let order_id = client.order(&option_contract)
+    .buy(10)
+    .box_top()
+    .submit()?;
+```
+
+**Products:** OPT (BOX exchange only)
+
+### Volatility Order
+
+Prices an option order from a volatility figure, given as a percentage (`40.0` = 40%); TWS derives the limit price.
+
+```rust
+use ibapi::orders::VolatilityType;
+
+let order_id = client.order(&option_contract)
+    .buy(10)
+    .volatility_order(40.0, VolatilityType::Annual)
+    .submit()?;
+```
+
+**Products:** FOP, OPT
+**Optional:** `.reference_price_type(..)` sets how TWS computes the limit price.
+
 ## Complex Orders
 
 ### Bracket Orders
@@ -741,32 +920,92 @@ println!("Stop loss: {}", bracket_ids.stop_loss);
 
 **When to use:** To automatically manage risk and profit targets.
 
+### Preset Attached Orders
+
+Asks TWS to attach a stop-loss and/or profit-taker to the order, priced from the order
+presets configured in TWS (Global Configuration → Presets). No child prices are sent;
+the client allocates the child order ids and TWS creates the children. Requires server
+version 218.
+
+```rust
+let ids = client.order(&contract)
+    .buy(100)
+    .limit(50.00)
+    .preset_stop_loss()
+    .preset_profit_taker()
+    .submit()?;
+
+println!("Parent order: {}", ids.parent);
+println!("Stop loss: {:?}", ids.stop_loss);      // Option<i32>
+println!("Profit taker: {:?}", ids.profit_taker);
+```
+
+If no preset is defined for the instrument, TWS discards the parent too: error 10355 on the
+order update stream, then status `Cancelled`. `submit()` doesn't wait for this, so watch
+`client.order_update_stream()`. For a `place_order` subscription instead, set
+`Order::preset_stop_loss_order_id` / `preset_profit_taker_order_id` to ids from
+`client.next_order_id()`.
+
+**When to use:** When stop-loss / profit-taker offsets are managed as TWS presets rather than
+computed by your code.
+
 ### One-Cancels-All (OCA)
 
 Groups orders where execution of one cancels all others.
 
 ```rust
-// Build individual orders with OCA group
+use ibapi::orders::OcaType;
+
 let order1 = client.order(&contract1)
     .buy(100)
     .limit(50.00)
-    .oca_group("MyOCA", 1)
     .build()?;
 
 let order2 = client.order(&contract2)
     .buy(100)
     .limit(45.00)
-    .oca_group("MyOCA", 1)
     .build()?;
 
-// Submit as OCA group (requires contract-order pairs)
-let order_ids = client.submit_oca_orders(vec![
+// Puts every order in "MyOCA" with the given type, overwriting any group already set.
+let order_ids = client.submit_oca_orders("MyOCA", OcaType::CancelWithBlock, vec![
     (contract1.clone(), order1),
-    (contract2.clone(), order2)
+    (contract2.clone(), order2),
 ])?;
 ```
 
+All orders are checked before any is sent: if one fails (an empty group, `OcaType::None`, an id in
+the request range), none goes out.
+
 **When to use:** When you want multiple entry strategies but only one execution.
+
+### Custom Linked Orders
+
+For a parent and children that a bracket doesn't cover, such as several exits, assign the ids
+yourself and send the chain with `submit_orders`. Each order goes out as built: set `transmit`
+false on every order but the last, and TWS holds the chain until the last one releases it.
+
+```rust
+let (parent_id, first_id, last_id) = (client.next_order_id(), client.next_order_id(), client.next_order_id());
+
+let mut entry = client.order(&contract).buy(100).limit(150.0).build()?;
+entry.transmit = false;
+let mut first_exit = client.order(&contract).sell(50).limit(160.0).parent(parent_id).build()?;
+first_exit.transmit = false;
+let last_exit = client.order(&contract).sell(50).limit(170.0).parent(parent_id).build()?;
+
+client.submit_orders([
+    (parent_id, &contract, &entry),
+    (first_id, &contract, &first_exit),
+    (last_id, &contract, &last_exit),
+])?;
+```
+
+All orders are checked before any is sent: a repeated id, id 0 or an id in the request range
+sends none. A held order gets no status and isn't listed by `open_orders`, so keep the ids: if a
+send fails partway, `Error::OrdersPartiallySent` names the ids that may be at TWS, and you cancel
+them by id after reconnecting.
+
+**When to use:** When your framework assigns order ids, or the chain isn't a single bracket.
 
 ## Algorithmic Orders
 
@@ -1010,13 +1249,14 @@ A separate IBKR algorithm from `AD` (Accumulate/Distribute) with a smaller param
 
 ```rust
 use ibapi::orders::builder::accu_distr;
+use ibapi::orders::OrderType;
 
 let order_id = client.order(&contract)
     .buy(1000)
     .limit(150.0)
     .algo(accu_distr()
         .time_between_orders(60)
-        .route_order_type("LMT")
+        .route_order_type(OrderType::Limit)
         .component_size(100)
         .active_time_start("20260101-09:30:00")
         .active_time_end("20260101-16:00:00")
@@ -1027,7 +1267,7 @@ let order_id = client.order(&contract)
 
 **Parameters:**
 - `time_between_orders` - Seconds between slices
-- `route_order_type` - Order routing type (typical values: "LMT", "MKT", "REL")
+- `route_order_type` - `OrderType` of the child orders (e.g. `OrderType::Limit`, `Market`, `Relative`)
 - `component_size` - Size of each child slice
 - `active_time_start` / `active_time_end` - Active period (format: "YYYYMMDD-HH:MM:SS")
 - `active_time_tz` - Time zone for the active period (e.g., "US/Eastern", "GMT")
@@ -1178,10 +1418,10 @@ advanced / BYO-id path: build an `Order` value directly, allocate the id with
 
 ```rust
 use ibapi::contracts::TagValue;
-use ibapi::orders::{Order, Action};
+use ibapi::orders::{Order, Action, OrderType};
 
 let order = Order {
-    order_type: "LMT".to_string(),
+    order_type: Some(OrderType::Limit),
     action: Action::Buy,
     total_quantity: 1000.0,
     limit_price: Some(150.0),
@@ -1217,14 +1457,14 @@ Control how long an order remains active:
 let order_id = client.order(&contract)
     .buy(100)
     .limit(150.00)
-    .good_till_cancel()
+    .good_till_canceled()
     .submit()?;
 
 // Good till specific date
 let order_id = client.order(&contract)
     .buy(100)
     .limit(150.00)
-    .good_till_date("20241231 23:59:59")
+    .good_till_date(datetime!(2024-12-31 23:59:59 -5))
     .submit()?;
 
 // Fill or kill - must fill entirely immediately or cancel
@@ -1284,9 +1524,10 @@ let analysis = client.order(&contract)
     .what_if()
     .analyze()?;
 
-println!("Initial margin: {}", analysis.init_margin);
-println!("Maintenance margin: {}", analysis.maint_margin);
-println!("Commission: {}", analysis.commission);
+// Each figure is `Option<f64>`: `None` when TWS sent no value.
+println!("Initial margin: {:?}", analysis.initial_margin_after);
+println!("Maintenance margin: {:?}", analysis.maintenance_margin_after);
+println!("Commission: {:?}", analysis.commission_and_fees);
 ```
 
 ## Important Notes
@@ -1299,9 +1540,14 @@ println!("Commission: {}", analysis.commission);
 
 ## Error Handling
 
-The fluent API validates orders at build time:
+An order needs a side (`buy`, `sell`, ...) and an order type (`market`, `limit`, ...). The builder tracks both in its type, so `build()`, `submit()` and `analyze()` without either don't compile; the same goes for a bracket without its entry, take-profit or stop-loss, and `exercise_options` without `exercise` or `lapse`.
+
+Values are checked at build time:
 
 ```rust
+use ibapi::builder::ValidationError;
+use ibapi::Error;
+
 // This will return an error - invalid price (NaN)
 let result = client.order(&contract)
     .buy(100)
@@ -1309,27 +1555,29 @@ let result = client.order(&contract)
     .build();
 
 match result {
-    Err(ValidationError::InvalidPrice(price)) => {
+    Err(Error::Validation(ValidationError::InvalidPrice(price))) => {
         println!("Invalid price: {}", price);
     }
     _ => {}
 }
 ```
 
+`build()`, `submit()` and `analyze()` return a bad value as `Error::Validation(ValidationError)`, as do `place_order`, `submit_order`, `cancel_order_with` and `global_cancel_with` for an `ext_operator` TWS would reject (`ValidationError::InvalidField`). A required input the type can't track is `Error::InvalidArgument`: `.order_type(..)` with a type whose price no earlier setter wrote (`.order_type(OrderType::Limit)` with no limit price), or `time_in_force(TimeInForce::GoodTillDate)` without a date.
+
 ## Custom Order Construction
 
 While the fluent API provides a convenient interface for creating common order types, you can also manually construct `Order` objects for more advanced or specialized scenarios. Orders can be submitted using either `place_order` or `submit_order` methods. This is the BYO-id / advanced path; reach for it when you need to set order fields not exposed by the fluent builder.
 
 ```rust
-use ibapi::orders::{Order, Action, TimeInForce};
+use ibapi::orders::{Order, Action, OrderType, TimeInForce};
 
 // Manually construct an order.
 let order = Order {
     action: Action::Buy,
-    order_type: "LMT".to_string(),
+    order_type: Some(OrderType::Limit),
     total_quantity: 100.0,
     limit_price: Some(150.50),
-    tif: TimeInForce::GoodTilCanceled,
+    tif: TimeInForce::GoodTillCanceled,
     outside_rth: true,
     ..Default::default()
 };

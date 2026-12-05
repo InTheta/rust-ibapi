@@ -4,19 +4,31 @@ default-members = ["."]
 
 [package]
 name = "ibapi"
-version = "3.3.0"
+version = "6.1.0"
 edition = "2021"
-authors = ["Wil Boayue <wil@wsbsolutions.com>"]
-description = "A Rust implementation of the Interactive Brokers TWS API, providing a reliable and user friendly interface for TWS and IB Gateway. Designed with a focus on simplicity and performance."
+rust-version = "1.88"
+authors = ["Wil Boayue <wil@wsblabs.com>"]
+description = "An unofficial Rust client for the Interactive Brokers TWS API: market data, orders, and account data, with async (Tokio) and blocking clients for TWS and IB Gateway."
 readme = "README.md"
-homepage = "https://github.com/wboayue/rust-ibapi/"
 repository = "https://github.com/wboayue/rust-ibapi/"
 documentation = "https://docs.rs/ibapi/latest/ibapi/"
 license = "MIT"
-keywords = ["algo-trading", "interactive-brokers", "tws"]
-categories = ["finance", "api-bindings"]
+keywords = ["interactive-brokers", "ibkr", "tws", "algo-trading", "trading"]
+categories = ["finance", "api-bindings", "asynchronous"]
 exclude = [
     "justfile",
+    "assets/",
+    ".github/",
+    ".gitignore",
+    ".dockerignore",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
+    "deny.toml",
+    "rustfmt.toml",
+    "rust-toolchain.toml",
+    "tools/",
+    "integration/",
+    "docs/rules/",
 ]
 
 [package.metadata.docs.rs]
@@ -34,6 +46,8 @@ default = ["async"]
 ## Async (tokio-based) client. When enabled alone, the async API is exposed as
 ## `client::Client`. When combined with `sync`, the async client remains at
 ## `client::Client` and the blocking client moves to `client::blocking::Client`.
+## On wasm targets it has no built-in TCP socket: connect over a stream you
+## open with `ClientBuilder::connector`.
 async = ["dep:tokio", "dep:tokio-stream", "dep:futures", "dep:async-trait"]
 
 ## Synchronous, blocking client backed by `crossbeam` channels. When enabled
@@ -41,27 +55,42 @@ async = ["dep:tokio", "dep:tokio-stream", "dep:futures", "dep:async-trait"]
 ## `async`, it lives at `client::blocking::Client`.
 sync = ["dep:crossbeam"]
 
-## Derive `utoipa::ToSchema` on public data types to participate in OpenAPI
-## schema generation for downstream HTTP services.
-utoipa = ["dep:utoipa"]
+## Derive `utoipa::ToSchema` (utoipa 6) on public data types to participate in
+## OpenAPI schema generation for downstream HTTP services. A later utoipa major
+## gets its own `utoipa-<major>` feature; if several are enabled, the newest wins.
+utoipa-6 = ["utoipa", "dep:utoipa6"]
+
+## Internal: the switch the derives check. Enable a `utoipa-<major>` feature,
+## which selects the utoipa crate, instead of this one.
+utoipa = []
+
+[lints.clippy]
+# Test names describe the behavior; `#[test]` already says it is a test.
+redundant_test_prefix = "warn"
 
 [dependencies]
 byteorder = "1.5.0"
 crossbeam = { version = "0.8.4", optional = true }
 log = "0.4.22"
 thiserror = "2.0"
-time = {version = "0.3.36", features = ["formatting", "macros", "local-offset", "parsing", "serde"]}
+time = {version = "0.3.47", features = ["formatting", "macros", "local-offset", "parsing", "serde"]}
 time-tz = "2.0.0"
 serde = {version = "1.0.214" , features = ["derive"]}
 serde_json = "1.0"
 prost = "0.14"
-utoipa = { version = "5", optional = true, features = ["time"] }
+utoipa6 = { package = "utoipa", version = "6", optional = true, features = ["time"] }
 
 # Async dependencies
-tokio = { version = "1.41", features = ["net", "rt-multi-thread", "sync", "time", "macros", "io-util"], optional = true }
+tokio = { version = "1.41", features = ["rt", "sync", "time", "macros", "io-util"], optional = true }
 tokio-stream = { version = "0.1", default-features = false, features = ["sync"], optional = true }
 futures = { version = "0.3.31", optional = true }
 async-trait = { version = "0.1.83", optional = true }
+
+# The async client's built-in TCP socket. Left out on wasm, where tokio's `net`
+# and `rt-multi-thread` are unavailable; connect with `ClientBuilder::connector`
+# there.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { version = "1.41", features = ["net", "rt-multi-thread"], optional = true }
 
 [dev-dependencies]
 anyhow = "1.0.92"
@@ -69,10 +98,13 @@ clap = { version = "4.5.20", features = ["derive"] }
 env_logger = "0.11.5"
 pretty_assertions = "1.4.1"
 tempfile = "3.13"
-temp-env = "0.3.6"
-serial_test = "3.1.1"
+# `async_closure` powers `async_with_vars`, needed by the async twin of the
+# raw-capture env-var test; `with_var` only takes a blocking closure.
+temp-env = { version = "0.3.6", features = ["async_closure"] }
+serial_test = "4.0.1"
+# Paused clock for the async rate-limiter test.
+tokio = { version = "1.41", features = ["test-util"] }
 toml = "1.0"
-serde_yaml = "0.9"
 # toml_edit = "0.22"  # Not needed - we're custom generating TOML
 
 [[example]]
@@ -126,8 +158,8 @@ path = "examples/async/user_info.rs"
 required-features = ["async"]
 
 [[example]]
-name = "async_request_fa"
-path = "examples/async/request_fa.rs"
+name = "async_fa_config"
+path = "examples/async/fa_config.rs"
 required-features = ["async"]
 
 [[example]]
@@ -171,6 +203,11 @@ path = "examples/async/order_update_stream.rs"
 required-features = ["async"]
 
 [[example]]
+name = "async_preset_attached_orders"
+path = "examples/async/preset_attached_orders.rs"
+required-features = ["async"]
+
+[[example]]
 name = "async_notice_stream"
 path = "examples/async/notice_stream.rs"
 required-features = ["async"]
@@ -181,8 +218,23 @@ path = "examples/async/place_order.rs"
 required-features = ["async"]
 
 [[example]]
+name = "async_wait_for_fill"
+path = "examples/async/wait_for_fill.rs"
+required-features = ["async"]
+
+[[example]]
+name = "async_wait_for_bracket"
+path = "examples/async/wait_for_bracket.rs"
+required-features = ["async"]
+
+[[example]]
 name = "async_realtime_bars"
 path = "examples/async/realtime_bars.rs"
+required-features = ["async"]
+
+[[example]]
+name = "async_stream_retry"
+path = "examples/async/stream_retry.rs"
 required-features = ["async"]
 
 [[example]]
@@ -201,6 +253,11 @@ path = "examples/async/historical_data.rs"
 required-features = ["async"]
 
 [[example]]
+name = "async_historical_data_subscribe"
+path = "examples/async/historical_data_subscribe.rs"
+required-features = ["async"]
+
+[[example]]
 name = "async_historical_ticks"
 path = "examples/async/historical_ticks.rs"
 required-features = ["async"]
@@ -211,8 +268,8 @@ path = "examples/async/head_timestamp.rs"
 required-features = ["async"]
 
 [[example]]
-name = "async_historical_schedules"
-path = "examples/async/historical_schedules.rs"
+name = "async_historical_schedule"
+path = "examples/async/historical_schedule.rs"
 required-features = ["async"]
 
 [[example]]
@@ -221,8 +278,8 @@ path = "examples/async/tick_by_tick_last.rs"
 required-features = ["async"]
 
 [[example]]
-name = "async_historical_ticks_midpoint"
-path = "examples/async/historical_ticks_midpoint.rs"
+name = "async_historical_ticks_mid_point"
+path = "examples/async/historical_ticks_mid_point.rs"
 required-features = ["async"]
 
 [[example]]
@@ -231,13 +288,13 @@ path = "examples/async/historical_ticks_trade.rs"
 required-features = ["async"]
 
 [[example]]
-name = "async_histogram_data"
-path = "examples/async/histogram_data.rs"
+name = "async_historical_ticks_between"
+path = "examples/async/historical_ticks_between.rs"
 required-features = ["async"]
 
 [[example]]
-name = "async_test_multiple_calls"
-path = "examples/async/test_multiple_calls.rs"
+name = "async_histogram_data"
+path = "examples/async/histogram_data.rs"
 required-features = ["async"]
 
 # Additional async examples
@@ -269,6 +326,11 @@ required-features = ["async"]
 [[example]]
 name = "async_contract_details"
 path = "examples/async/contract_details.rs"
+required-features = ["async"]
+
+[[example]]
+name = "async_contract_details_stream"
+path = "examples/async/contract_details_stream.rs"
 required-features = ["async"]
 
 [[example]]
@@ -312,6 +374,11 @@ path = "examples/async/option_chain.rs"
 required-features = ["async"]
 
 [[example]]
+name = "async_options_exercise"
+path = "examples/async/options_exercise.rs"
+required-features = ["async"]
+
+[[example]]
 name = "async_scanner_parameters"
 path = "examples/async/scanner_parameters.rs"
 required-features = ["async"]
@@ -327,8 +394,8 @@ path = "examples/async/scanner_subscription_complex.rs"
 required-features = ["async"]
 
 [[example]]
-name = "async_test_clone_subscription"
-path = "examples/async/test_clone_subscription.rs"
+name = "async_subscription_fan_out"
+path = "examples/async/subscription_fan_out.rs"
 required-features = ["async"]
 
 # Sync-only examples
@@ -428,6 +495,16 @@ path = "examples/sync/submit_order.rs"
 required-features = ["sync"]
 
 [[example]]
+name = "wait_for_fill"
+path = "examples/sync/wait_for_fill.rs"
+required-features = ["sync"]
+
+[[example]]
+name = "wait_for_bracket"
+path = "examples/sync/wait_for_bracket.rs"
+required-features = ["sync"]
+
+[[example]]
 name = "calculate_implied_volatility"
 path = "examples/sync/calculate_implied_volatility.rs"
 required-features = ["sync"]
@@ -440,6 +517,11 @@ required-features = ["sync"]
 [[example]]
 name = "contract_details"
 path = "examples/sync/contract_details.rs"
+required-features = ["sync"]
+
+[[example]]
+name = "contract_details_stream"
+path = "examples/sync/contract_details_stream.rs"
 required-features = ["sync"]
 
 [[example]]
@@ -463,6 +545,11 @@ path = "examples/sync/historical_data.rs"
 required-features = ["sync"]
 
 [[example]]
+name = "historical_data_subscribe"
+path = "examples/sync/historical_data_subscribe.rs"
+required-features = ["sync"]
+
+[[example]]
 name = "historical_data_adjusted"
 path = "examples/sync/historical_data_adjusted.rs"
 required-features = ["sync"]
@@ -478,13 +565,13 @@ path = "examples/sync/historical_data_options.rs"
 required-features = ["sync"]
 
 [[example]]
-name = "historical_schedules"
-path = "examples/sync/historical_schedules.rs"
+name = "historical_schedule"
+path = "examples/sync/historical_schedule.rs"
 required-features = ["sync"]
 
 [[example]]
-name = "historical_schedules_ending_now"
-path = "examples/sync/historical_schedules_ending_now.rs"
+name = "historical_schedule_ending_now"
+path = "examples/sync/historical_schedule_ending_now.rs"
 required-features = ["sync"]
 
 [[example]]
@@ -495,6 +582,11 @@ required-features = ["sync"]
 [[example]]
 name = "historical_ticks_trade"
 path = "examples/sync/historical_ticks_trade.rs"
+required-features = ["sync"]
+
+[[example]]
+name = "historical_ticks_between"
+path = "examples/sync/historical_ticks_between.rs"
 required-features = ["sync"]
 
 [[example]]
@@ -603,8 +695,8 @@ path = "examples/sync/tick_by_tick_last.rs"
 required-features = ["sync"]
 
 [[example]]
-name = "tick_by_tick_midpoint"
-path = "examples/sync/tick_by_tick_midpoint.rs"
+name = "tick_by_tick_mid_point"
+path = "examples/sync/tick_by_tick_mid_point.rs"
 required-features = ["sync"]
 
 [[example]]
@@ -643,8 +735,8 @@ path = "examples/sync/user_info.rs"
 required-features = ["sync"]
 
 [[example]]
-name = "request_fa"
-path = "examples/sync/request_fa.rs"
+name = "fa_config"
+path = "examples/sync/fa_config.rs"
 required-features = ["sync"]
 
 [[example]]
@@ -727,28 +819,6 @@ required-features = ["sync"]
 name = "readme_place_order"
 path = "examples/sync/readme_place_order.rs"
 required-features = ["sync"]
-
-
-[[example]]
-name = "trace_test"
-path = "examples/sync/trace_test.rs"
-required-features = ["sync"]
-
-[[example]]
-name = "async_trace_test"
-path = "examples/async/trace_test.rs"
-required-features = ["async"]
-
-[[example]]
-name = "async_trace_test_simple"
-path = "examples/async/trace_test_simple.rs"
-required-features = ["async"]
-
-[[example]]
-name = "record_interactions"
-path = "examples/record_interactions.rs"
-required-features = ["sync"]
-
 
 [[example]]
 name = "async_group_events"

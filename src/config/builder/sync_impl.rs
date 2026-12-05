@@ -2,7 +2,7 @@
 
 use super::update_config_builder::UpdateConfigBuilder;
 use crate::client::sync::Client;
-use crate::common::request_helpers;
+use crate::common::request_helpers::{self, expect_proto};
 use crate::config::common::{decoders, encoders};
 use crate::config::UpdateConfigResponse;
 use crate::protocol::{check_version, Features};
@@ -14,6 +14,9 @@ impl UpdateConfigBuilder<'_, Client> {
     /// Returns the gateway's [`UpdateConfigResponse`]. If its `warnings` are
     /// non-empty the edit was not applied — re-submit with each warning passed
     /// to [`accept_warning`](UpdateConfigBuilder::accept_warning).
+    ///
+    /// # Errors
+    /// [`Error::Timeout`] if TWS hasn't answered within the client's one-shot bound; see [`one_shot_timeout`](crate::client::blocking::ClientBuilder::one_shot_timeout).
     ///
     /// # Examples
     ///
@@ -37,13 +40,12 @@ impl UpdateConfigBuilder<'_, Client> {
     /// println!("{response:?}");
     /// ```
     pub fn submit(self) -> Result<UpdateConfigResponse, Error> {
-        check_version(self.client.server_version, Features::UPDATE_CONFIG)?;
+        check_version(self.client.server_version(), Features::UPDATE_CONFIG)?;
 
-        request_helpers::blocking::one_shot_request_with_retry(
+        request_helpers::blocking::one_shot_by_request_id(
             self.client,
             |request_id| encoders::encode_update_config(&self.to_proto(request_id)),
-            decoders::decode_update_config_message,
-            || Err(Error::UnexpectedEndOfStream),
+            expect_proto(decoders::decode_update_config_proto),
         )
     }
 }

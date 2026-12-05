@@ -30,12 +30,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match result {
             Ok(article) => {
                 println!("\n--- Breaking News ---");
-                println!("Time: {}", article.time);
+                match article.time {
+                    Some(time) => println!("Time: {time}"),
+                    None => println!("Time: unknown"),
+                }
                 println!("Provider: {}", article.provider_code);
                 println!("Article ID: {}", article.article_id);
                 println!("Headline: {}", article.headline);
-                if !article.extra_data.is_empty() {
-                    println!("Extra data: {}", article.extra_data);
+                if let Some(extra_data) = &article.extra_data {
+                    println!("Extra data: {}", extra_data);
                 }
             }
             Err(e) => {

@@ -3,7 +3,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --features sync --example wsh_event_data_by_filter
+//! cargo run --no-default-features --features sync --example wsh_event_data_by_filter
 //! ```
 
 use ibapi::client::blocking::Client;
@@ -30,10 +30,12 @@ fn main() {
     let filter = filter.replace("\n", "").to_string();
 
     let subscription = client
-        .wsh_event_data_by_filter(&filter, None, None)
+        .wsh_event_data_by_filter(&filter)
+        .subscribe()
         .expect("request wsh event data failed");
 
-    for event_data in subscription.iter_data() {
+    // TWS sends no end marker for WSH event data: stop once nothing has arrived for 10 seconds.
+    for event_data in subscription.timeout_iter_data(std::time::Duration::from_secs(10)) {
         match event_data {
             Ok(event_data) => println!("{event_data:?}"),
             Err(error) => {

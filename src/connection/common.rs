@@ -1,19 +1,25 @@
 //! Common connection logic shared between sync and async implementations
 
-use log::{debug, error, info, warn};
+use std::sync::Arc;
+use std::time::Duration;
+
+use log::{debug, error, warn};
 use time::macros::format_description;
 use time::OffsetDateTime;
-use time_tz::{OffsetResult, PrimitiveDateTimeExt, Tz};
+use time_tz::Tz;
 
+use super::ConnectionMetadata;
 use crate::accounts::AccountUpdate;
-use crate::common::timezone::find_timezone;
+use crate::common::timezone::{find_timezone, resolve_local};
 use crate::errors::Error;
 use crate::messages::{
-    encode_length, encode_protobuf_message, IncomingMessages, Notice, OutgoingMessages, ResponseMessage, HANDSHAKE_DECODE_FAILURE_CODE,
-    HANDSHAKE_UNKNOWN_FRAME_CODE, PROTOBUF_MSG_ID,
+    encode_length, encode_protobuf_message, split_message_id, IncomingMessages, Notice, OutgoingMessages, ResponseMessage, CLIENT_ID_IN_USE_CODE,
+    PAPER_DISCLAIMER_CODE, PROTOBUF_MSG_ID,
 };
-use crate::orders::{CommissionReport, ExecutionData, OrderData, OrderStatus};
+use crate::notices::DroppedFrame;
+use crate::orders::{CommissionAndFeesReport, CompletedOrder, ExecutionData, OrderData, OrderStatus};
 use crate::server_versions;
+use crate::transport::common::{FibonacciBackoff, NoticeSink, RECONNECT_BACKOFF_MAX_SECS};
 
 /// Domain-typed messages delivered to the startup callback during the
 /// connection handshake (initial connect *and* auto-reconnect).
@@ -23,10 +29,11 @@ use crate::server_versions;
 /// replays), or when the previous session left outstanding orders / account
 /// state worth resending. Frame kinds with no typed variant — and frames whose
 /// typed decoder fails — are routed to the notice stream
-/// ([`Client::notice_stream`](crate::Client::notice_stream)) instead, using
-/// the synthesized codes
-/// [`HANDSHAKE_UNKNOWN_FRAME_CODE`](crate::HANDSHAKE_UNKNOWN_FRAME_CODE) and
-/// [`HANDSHAKE_DECODE_FAILURE_CODE`](crate::HANDSHAKE_DECODE_FAILURE_CODE).
+/// ([`Client::notice_stream`](crate::Client::notice_stream)) instead, as
+/// [`DroppedFrame::UnexpectedInHandshake`](crate::notices::DroppedFrame::UnexpectedInHandshake)
+/// and [`DroppedFrame::DecodeFailed`](crate::notices::DroppedFrame::DecodeFailed).
+/// A frame whose message id maps to no kind raises
+/// [`DroppedFrame::UnknownType`](crate::notices::DroppedFrame::UnknownType).
 #[derive(Debug)]
 #[non_exhaustive]
 #[allow(clippy::large_enum_variant)]
@@ -45,15 +52,15 @@ pub enum StartupMessage {
     AccountUpdate(AccountUpdate),
     /// Execution detail — TWS replays prior fills to the Master Client ID
     /// after `start_api` when the previous session bound them.
-    Execution(ExecutionData),
+    ExecutionData(ExecutionData),
     /// Commission and fees report — TWS replays the per-fill commission to
-    /// the Master Client ID alongside [`Execution`](Self::Execution).
-    CommissionReport(CommissionReport),
+    /// the Master Client ID alongside [`ExecutionData`](Self::ExecutionData).
+    CommissionAndFeesReport(CommissionAndFeesReport),
     /// Completed (terminal-state) order — TWS replays the closed-order history
     /// at handshake time when a prior session requested
-    /// `reqCompletedOrders`. The contained [`OrderData::order_id`] is the
-    /// legacy sentinel `-1` (no live order id for completed orders).
-    CompletedOrder(OrderData),
+    /// `reqCompletedOrders`. The order's id is `order.order_id`, which can be `0`;
+    /// `order.perm_id` identifies the order.
+    CompletedOrder(CompletedOrder),
     /// End-of-executions marker. No payload.
     ExecutionDataEnd,
     /// End-of-completed-orders marker. No payload.
@@ -63,6 +70,15 @@ pub enum StartupMessage {
 impl StartupMessage {
     /// The TWS message type that produced this startup message. Useful for
     /// telemetry / logging without unpacking the typed payload.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use ibapi::{IncomingMessages, StartupMessage};
+    ///
+    /// let message = StartupMessage::OpenOrderEnd;
+    /// assert_eq!(message.message_type(), IncomingMessages::OpenOrderEnd);
+    /// ```
     pub fn message_type(&self) -> IncomingMessages {
         match self {
             StartupMessage::OpenOrder(_) => IncomingMessages::OpenOrder,
@@ -74,8 +90,8 @@ impl StartupMessage {
                 AccountUpdate::UpdateTime(_) => IncomingMessages::AccountUpdateTime,
                 AccountUpdate::End => IncomingMessages::AccountDownloadEnd,
             },
-            StartupMessage::Execution(_) => IncomingMessages::ExecutionData,
-            StartupMessage::CommissionReport(_) => IncomingMessages::CommissionsReport,
+            StartupMessage::ExecutionData(_) => IncomingMessages::ExecutionData,
+            StartupMessage::CommissionAndFeesReport(_) => IncomingMessages::CommissionsAndFeesReport,
             StartupMessage::CompletedOrder(_) => IncomingMessages::CompletedOrder,
             StartupMessage::ExecutionDataEnd => IncomingMessages::ExecutionDataEnd,
             StartupMessage::CompletedOrdersEnd => IncomingMessages::CompletedOrdersEnd,
@@ -83,35 +99,120 @@ impl StartupMessage {
     }
 }
 
-/// Sink for unrouted notices observed during the handshake. Production impls
-/// forward to the per-feature notice broadcaster owned by `Connection`, so
-/// handshake-time notices reach any pre-bound `NoticeStream` the user obtained
-/// from `ClientBuilder::connect_with_notice_stream`.
-pub(crate) trait NoticeSink: Send + Sync {
-    fn deliver(&self, notice: Notice);
-}
-
-#[cfg(feature = "sync")]
-impl NoticeSink for crate::transport::sync::NoticeBroadcaster {
-    fn deliver(&self, notice: Notice) {
-        self.broadcast(notice);
-    }
-}
-
-#[cfg(feature = "async")]
-impl NoticeSink for tokio::sync::broadcast::Sender<Notice> {
-    fn deliver(&self, notice: Notice) {
-        let _ = self.send(notice);
-    }
-}
-
-/// Handshake-time context bundling the optional typed-message callback and the
-/// mandatory notice sink. Internal use only; the public surface is
+/// Handshake-time context bundling the client id `start_api` sent, the
+/// optional typed-message callback and the mandatory notice sink. Internal use only; the public surface is
 /// `ClientBuilder` (`crate::client::ClientBuilder` for async,
 /// `crate::client::blocking::ClientBuilder` for sync).
 pub(crate) struct StartupHandshakeContext<'a> {
+    /// The id `start_api` sent, named by [`Error::ClientIdInUse`].
+    pub client_id: i32,
     pub startup: Option<&'a (dyn Fn(StartupMessage) + Send + Sync)>,
     pub notice_sink: &'a (dyn NoticeSink + Sync),
+}
+
+/// User callback for typed startup messages; fires on every handshake.
+pub(crate) type StartupCallback = Arc<dyn Fn(StartupMessage) + Send + Sync>;
+
+/// Validated connection settings shared by both transports. Each side passes
+/// its notice sink alongside.
+#[derive(Clone)]
+pub(crate) struct ConnectionConfig {
+    pub(crate) endpoint: Endpoint,
+    pub(crate) client_id: i32,
+    pub(crate) startup_callback: Option<StartupCallback>,
+    /// `None` means retry forever.
+    pub(crate) max_reconnect_attempts: Option<u32>,
+}
+
+/// Where a connection reaches TWS: exactly one of the builder's `address` or
+/// `connector`. The async client turns it into a socket connector with
+/// `Endpoint::into_connector`, in `transport/async/io.rs`, beside the TCP one;
+/// the blocking client in `Connection::connect`.
+#[derive(Clone)]
+pub(crate) enum Endpoint {
+    /// The built-in TCP socket.
+    Tcp {
+        address: String,
+        // The async client has no TCP socket on wasm, so only the blocking one reads it there.
+        #[cfg_attr(all(target_family = "wasm", not(feature = "sync")), allow(dead_code))]
+        tcp_no_delay: bool,
+    },
+    /// A caller's stream for the async client, opened again on every reconnect.
+    #[cfg(feature = "async")]
+    Stream(crate::transport::r#async::Connector),
+    /// A caller's stream for the blocking client, opened again on every reconnect.
+    #[cfg(feature = "sync")]
+    BlockingStream(crate::transport::sync::Connector),
+}
+
+/// The first connect's retry while TWS restarts, for
+/// `ClientBuilder::connect_retry_for`: paced like the reconnect, with attempts
+/// starting within a budget. The table in `common_tests.rs`, mirrored in
+/// `docs/state-machines.md`, gives each rule its evidence.
+pub(crate) struct ConnectRetry {
+    budget: Duration,
+    backoff: FibonacciBackoff,
+}
+
+impl ConnectRetry {
+    pub(crate) fn new(budget: Duration) -> Self {
+        Self {
+            budget,
+            backoff: FibonacciBackoff::new(RECONNECT_BACKOFF_MAX_SECS),
+        }
+    }
+
+    /// After an attempt failed with `error`, `elapsed` after the first attempt
+    /// began: `Ok` with the wait before the next attempt, the reconnect's next
+    /// delay cut to what is left of the budget, so the last attempt starts as
+    /// the budget ends; `Err(error)` when the error is not one a restarting
+    /// TWS gave, or the budget is spent.
+    pub(crate) fn delay(&mut self, error: Error, elapsed: Duration) -> Result<Duration, Error> {
+        if !is_startup_refusal(&error) {
+            return Err(error);
+        }
+        let left = self.budget.saturating_sub(elapsed);
+        if left.is_zero() {
+            return Err(error);
+        }
+        Ok(self.backoff.next_delay().min(left))
+    }
+}
+
+/// Whether the connect failed the way it did against a restarting TWS: the
+/// port refused, the connection reset (seen on the read on macOS; a broken
+/// pipe or a broken socket is the same reset met on a write), or a paper TWS's
+/// notice 10141 ([`Error::PaperDisclaimerNotAccepted`]). A refused port looks
+/// the same when TWS is not running.
+///
+/// Narrower than [`Error::is_connection_lost`] on purpose: an end of file and
+/// an aborted connection were not seen from a restarting TWS, and a handshake
+/// TWS closes ([`Error::ConnectionRejected`]) or a client id in use (326) does
+/// not clear by waiting.
+fn is_startup_refusal(error: &Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        Error::Io(e) => matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+        ),
+        Error::ConnectionReset => true,
+        Error::PaperDisclaimerNotAccepted => true,
+        _ => false,
+    }
+}
+
+/// How long connect, and each reconnect attempt, waits for each startup frame
+/// (handshake ack, account info) before giving up: bounds a gateway that
+/// accepts TCP but never answers, while leaving a loaded one time to reply.
+pub(crate) const STARTUP_STALL: Duration = Duration::from_secs(30);
+
+/// The error a startup read fails with after [`STARTUP_STALL`] without a frame.
+pub(crate) fn startup_stall_error() -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("no startup reply from TWS within {STARTUP_STALL:?}"),
+    ))
 }
 
 /// Data exchanged during the connection handshake
@@ -135,7 +236,7 @@ pub trait ConnectionProtocol {
     fn parse_handshake_response(&self, response: &mut ResponseMessage) -> Result<HandshakeData, Self::Error>;
 
     /// Format the start API message as raw bytes (without length prefix).
-    fn format_start_api(&self, client_id: i32, server_version: i32) -> Vec<u8>;
+    fn format_start_api(&self, client_id: i32) -> Vec<u8>;
 
     /// Parse account information from incoming messages.
     ///
@@ -143,12 +244,7 @@ pub trait ConnectionProtocol {
     /// [`AccountInfo`]. Anything else is delegated to
     /// [`dispatch_unsolicited_message`] so the callbacks decide how to surface
     /// (or drop) it.
-    fn parse_account_info(
-        &self,
-        server_version: i32,
-        message: &mut ResponseMessage,
-        ctx: &StartupHandshakeContext<'_>,
-    ) -> Result<AccountInfo, Self::Error>;
+    fn parse_account_info(&self, message: &ResponseMessage, ctx: &StartupHandshakeContext<'_>) -> Result<AccountInfo, Self::Error>;
 }
 
 /// Account information received during connection establishment
@@ -156,6 +252,35 @@ pub trait ConnectionProtocol {
 pub struct AccountInfo {
     pub next_order_id: Option<i32>,
     pub managed_accounts: Option<String>,
+}
+
+/// `receive_account_info` gives up once more than this many frames have
+/// arrived without a complete [`AccountInfo`].
+pub(crate) const MAX_ACCOUNT_INFO_ATTEMPTS: i32 = 100;
+
+impl AccountInfo {
+    /// Takes each field `other` carries. Returns true once both fields are set.
+    pub(crate) fn merge(&mut self, other: AccountInfo) -> bool {
+        if other.next_order_id.is_some() {
+            self.next_order_id = other.next_order_id;
+        }
+        if other.managed_accounts.is_some() {
+            self.managed_accounts = other.managed_accounts;
+        }
+        self.next_order_id.is_some() && self.managed_accounts.is_some()
+    }
+}
+
+impl ConnectionMetadata {
+    /// Copies the fields `info` carries; absent fields leave the current value.
+    pub(crate) fn apply_account_info(&mut self, info: AccountInfo) {
+        if let Some(next_order_id) = info.next_order_id {
+            self.next_order_id = next_order_id;
+        }
+        if let Some(managed_accounts) = info.managed_accounts {
+            self.managed_accounts = managed_accounts;
+        }
+    }
 }
 
 /// Standard connection handler implementation
@@ -169,7 +294,7 @@ impl Default for ConnectionHandler {
     fn default() -> Self {
         Self {
             min_version: server_versions::PROTOBUF_REST_MESSAGES_3,
-            max_version: server_versions::ODD_LOT_BID_ASK_QUOTES,
+            max_version: server_versions::EARLY_SESSION,
         }
     }
 }
@@ -198,7 +323,7 @@ impl ConnectionProtocol for ConnectionHandler {
         })
     }
 
-    fn format_start_api(&self, client_id: i32, _server_version: i32) -> Vec<u8> {
+    fn format_start_api(&self, client_id: i32) -> Vec<u8> {
         use prost::Message;
 
         let request = crate::proto::StartApiRequest {
@@ -209,26 +334,32 @@ impl ConnectionProtocol for ConnectionHandler {
         encode_protobuf_message(OutgoingMessages::StartApi as i32, &request.encode_to_vec())
     }
 
-    fn parse_account_info(
-        &self,
-        server_version: i32,
-        message: &mut ResponseMessage,
-        ctx: &StartupHandshakeContext<'_>,
-    ) -> Result<AccountInfo, Self::Error> {
-        use prost::Message;
-
+    fn parse_account_info(&self, message: &ResponseMessage, ctx: &StartupHandshakeContext<'_>) -> Result<AccountInfo, Self::Error> {
         let mut info = AccountInfo::default();
 
         match message.message_type() {
             IncomingMessages::NextValidId => {
-                let proto = crate::proto::NextValidId::decode(message.require_proto()?)?;
+                let proto: crate::proto::NextValidId = message.proto()?;
                 info.next_order_id = proto.order_id;
             }
             IncomingMessages::ManagedAccounts => {
-                let proto = crate::proto::ManagedAccounts::decode(message.require_proto()?)?;
+                let proto: crate::proto::ManagedAccounts = message.proto()?;
                 info.managed_accounts = proto.accounts_list;
             }
-            _ => dispatch_unsolicited_message(server_version, message, ctx),
+            IncomingMessages::Error => {
+                // Still logged and delivered like any handshake notice.
+                dispatch_unsolicited_message(message, ctx);
+                // TWS answers a held client id, and a paper TWS not yet taking
+                // sessions, with this one frame, then closes the socket; reading
+                // on would end in a reset or end of file that says less.
+                let notice = Notice::from(message);
+                match notice.code {
+                    CLIENT_ID_IN_USE_CODE => return Err(Error::ClientIdInUse { client_id: ctx.client_id }),
+                    PAPER_DISCLAIMER_CODE => return Err(Error::PaperDisclaimerNotAccepted),
+                    _ => {}
+                }
+            }
+            _ => dispatch_unsolicited_message(message, ctx),
         }
 
         Ok(info)
@@ -241,17 +372,18 @@ impl ConnectionProtocol for ConnectionHandler {
 /// typed frames (`OpenOrder` / `OrderStatus` / account-update / execution /
 /// commission / completed-order, plus the corresponding end markers) decode
 /// into typed [`StartupMessage`] values for the optional startup callback.
-/// Decode failures and unknown frame kinds route to the notice sink with
-/// synthesized codes ([`HANDSHAKE_DECODE_FAILURE_CODE`] and
-/// [`HANDSHAKE_UNKNOWN_FRAME_CODE`]) so observers via
+/// Decode failures, recognized kinds with no typed variant, and unrecognized
+/// message ids route to the notice sink as a [`DroppedFrame`] so observers via
 /// [`Client::notice_stream`](crate::Client::notice_stream) can detect them.
-pub(crate) fn dispatch_unsolicited_message(_server_version: i32, message: &mut ResponseMessage, ctx: &StartupHandshakeContext<'_>) {
+pub(crate) fn dispatch_unsolicited_message(message: &ResponseMessage, ctx: &StartupHandshakeContext<'_>) {
     use crate::accounts::common::decode_account_update_message;
-    use crate::orders::common::{decode_commission_report, decode_completed_order, decode_execution_data, decode_open_order, decode_order_status};
+    use crate::orders::common::{
+        decode_commission_and_fees_report, decode_completed_order, decode_execution_data, decode_open_order, decode_order_status,
+    };
 
     /// Run a typed decoder; fire the callback with the typed payload on
-    /// success, or emit a synthesized decode-failure notice on error. The
-    /// decoder only runs when a callback is present, but the failure notice
+    /// success, or report a [`DroppedFrame::DecodeFailed`] on error. The
+    /// decoder only runs when a callback is present, but the failure event
     /// always fires when a decode is attempted.
     fn dispatch_typed<T>(
         ctx: &StartupHandshakeContext<'_>,
@@ -262,10 +394,7 @@ pub(crate) fn dispatch_unsolicited_message(_server_version: i32, message: &mut R
         let Some(cb) = ctx.startup else { return };
         match decode() {
             Ok(t) => cb(wrap(t)),
-            Err(e) => ctx.notice_sink.deliver(Notice::synthesized(
-                HANDSHAKE_DECODE_FAILURE_CODE,
-                format!("handshake decoder failed for {kind:?}: {e}"),
-            )),
+            Err(e) => DroppedFrame::DecodeFailed { kind, error: e.to_string() }.report(ctx.notice_sink),
         }
     }
 
@@ -280,13 +409,9 @@ pub(crate) fn dispatch_unsolicited_message(_server_version: i32, message: &mut R
     let kind = message.message_type();
     match kind {
         IncomingMessages::Error => {
-            let notice = Notice::from(&*message);
-            if notice.is_warning() || notice.is_system_message() {
-                info!("{notice}");
-            } else {
-                error!("Error during account info: {notice}");
-            }
-            ctx.notice_sink.deliver(notice);
+            let notice = Notice::from(message);
+            notice.log();
+            ctx.notice_sink.deliver(notice.into());
         }
         IncomingMessages::OpenOrder => dispatch_typed(ctx, kind, || decode_open_order(message), StartupMessage::OpenOrder),
         IncomingMessages::OrderStatus => dispatch_typed(ctx, kind, || decode_order_status(message), StartupMessage::OrderStatus),
@@ -295,19 +420,25 @@ pub(crate) fn dispatch_unsolicited_message(_server_version: i32, message: &mut R
         | IncomingMessages::PortfolioValue
         | IncomingMessages::AccountUpdateTime
         | IncomingMessages::AccountDownloadEnd => dispatch_typed(ctx, kind, || decode_account_update_message(message), StartupMessage::AccountUpdate),
-        IncomingMessages::ExecutionData => dispatch_typed(ctx, kind, || decode_execution_data(message), StartupMessage::Execution),
-        IncomingMessages::CommissionsReport => dispatch_typed(ctx, kind, || decode_commission_report(message), StartupMessage::CommissionReport),
+        IncomingMessages::ExecutionData => dispatch_typed(ctx, kind, || decode_execution_data(message), StartupMessage::ExecutionData),
+        IncomingMessages::CommissionsAndFeesReport => dispatch_typed(
+            ctx,
+            kind,
+            || decode_commission_and_fees_report(message),
+            StartupMessage::CommissionAndFeesReport,
+        ),
         IncomingMessages::CompletedOrder => dispatch_typed(ctx, kind, || decode_completed_order(message), StartupMessage::CompletedOrder),
         IncomingMessages::ExecutionDataEnd => dispatch_unit(ctx, StartupMessage::ExecutionDataEnd),
         IncomingMessages::CompletedOrdersEnd => dispatch_unit(ctx, StartupMessage::CompletedOrdersEnd),
+        // An id that maps to no kind is the shape a framing slip takes; it
+        // reports the same `DroppedFrame::UnknownType` here as in steady-state routing, since a
+        // reconnect runs through this window.
+        IncomingMessages::NotValid => DroppedFrame::unknown_type(message).report(ctx.notice_sink),
         _ => {
-            // Unknown frame kind: log + emit synthesized notice. Fires
-            // regardless of callback presence (no typed variant to receive).
-            warn!("unrouted handshake frame: {kind:?}");
-            ctx.notice_sink.deliver(Notice::synthesized(
-                HANDSHAKE_UNKNOWN_FRAME_CODE,
-                format!("unsolicited handshake frame with no typed variant: {kind:?}"),
-            ));
+            // Recognized kind with no typed variant: log + report the dropped
+            // frame. Fires regardless of callback presence (no typed variant
+            // to receive).
+            DroppedFrame::UnexpectedInHandshake { kind }.report(ctx.notice_sink);
         }
     }
 }
@@ -322,90 +453,117 @@ pub(crate) fn dispatch_unsolicited_message(_server_version: i32, message: &mut R
 /// letting the gateway silently drop our messages.
 pub(crate) fn require_protobuf_support(server_version: i32) -> Result<(), Error> {
     if server_version < server_versions::PROTOBUF_REST_MESSAGES_3 {
-        return Err(Error::ServerVersion(
-            server_versions::PROTOBUF_REST_MESSAGES_3,
-            server_version,
-            format!(
+        return Err(Error::ServerVersion {
+            required: server_versions::PROTOBUF_REST_MESSAGES_3,
+            actual: server_version,
+            feature: format!(
                 "protobuf transport — rust-ibapi 3.x requires TWS or IB Gateway with server version {} or later; please upgrade",
                 server_versions::PROTOBUF_REST_MESSAGES_3
             ),
-        ));
+        });
     }
     Ok(())
 }
 
-/// Parse connection time from TWS format
-/// Format: "20230405 22:20:39 PST"
+/// Handshake reply fields the connection keeps.
+#[derive(Debug)]
+pub(crate) struct HandshakeAck {
+    pub server_version: i32,
+    pub connection_time: Option<OffsetDateTime>,
+    pub time_zone: Option<&'static Tz>,
+}
+
+/// Parses the handshake reply into a [`HandshakeAck`]. A reply that ends in `UnexpectedEof` becomes
+/// [`Error::ConnectionRejected`].
 ///
-/// Returns `Err(Error::UnsupportedTimeZone)` when the gateway includes a timezone
-/// name that is not in `TIMEZONE_ALIASES` and not a recognised IANA zone. Other
-/// failure modes (truncated string, unparseable date) remain tolerant and yield
-/// `Ok` with `None` for the affected component.
-pub fn parse_connection_time(connection_time: &str) -> Result<(Option<OffsetDateTime>, Option<&'static Tz>), Error> {
-    let parts: Vec<&str> = connection_time.split(' ').collect();
+/// The reply is read as raw text, bypassing `parse_raw_message`, which would
+/// misinterpret it as binary when server_version >= PROTOBUF (on reconnect).
+pub(crate) fn parse_handshake_ack(handler: &ConnectionHandler, ack: Result<Vec<u8>, Error>) -> Result<HandshakeAck, Error> {
+    match ack {
+        Ok(data) => {
+            let raw_string = String::from_utf8_lossy(&data).into_owned();
+            let mut response = ResponseMessage::from(&raw_string);
+            let handshake_data = handler.parse_handshake_response(&mut response)?;
+            let (connection_time, time_zone) = parse_connection_time(&handshake_data.server_time);
+            Ok(HandshakeAck {
+                server_version: handshake_data.server_version,
+                connection_time,
+                time_zone,
+            })
+        }
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::ConnectionRejected(format!(
+            "server may be rejecting connections from this host: {err}"
+        ))),
+        Err(err) => Err(err),
+    }
+}
 
-    if parts.len() < 3 {
+/// Parse connection time from TWS format
+/// Format: "20230105 22:20:39 PST"
+///
+/// Never fails the handshake. A truncated string, an unparseable date or a
+/// timezone name that no alias or IANA zone matches yields `None` for the
+/// affected component; the unmatched name is logged with how to map it.
+pub fn parse_connection_time(connection_time: &str) -> (Option<OffsetDateTime>, Option<&'static Tz>) {
+    // The zone is everything after the time and may contain spaces ("China Standard Time").
+    let mut parts = connection_time.splitn(3, ' ');
+    let (Some(date), Some(time), Some(tz_name)) = (parts.next(), parts.next(), parts.next()) else {
         error!("Invalid connection time format: {connection_time}");
-        return Ok((None, None));
-    }
+        return (None, None);
+    };
 
-    // Combine timezone parts if more than 3 parts (e.g., "China Standard Time")
-    let tz_name = if parts.len() > 3 { parts[2..].join(" ") } else { parts[2].to_string() };
-    let zones = find_timezone(&tz_name);
-
-    if zones.is_empty() {
-        return Err(Error::UnsupportedTimeZone(tz_name));
-    }
-
-    let timezone = zones[0];
+    let Some(timezone) = find_timezone(tz_name) else {
+        warn!("{}", Error::UnsupportedTimeZone(tz_name.to_string()));
+        return (None, None);
+    };
 
     let format = format_description!("[year][month][day] [hour]:[minute]:[second]");
-    let date_str = format!("{} {}", parts[0], parts[1]);
+    let date_str = format!("{date} {time}");
     let date = time::PrimitiveDateTime::parse(date_str.as_str(), format);
 
     match date {
-        Ok(connected_at) => match connected_at.assume_timezone(timezone) {
-            OffsetResult::Some(date) => Ok((Some(date), Some(timezone))),
-            _ => {
-                log::warn!("Error setting timezone");
-                Ok((None, Some(timezone)))
-            }
-        },
+        Ok(connected_at) => (Some(resolve_local(connected_at, timezone)), Some(timezone)),
         Err(err) => {
-            log::warn!("Could not parse connection time from {date_str}: {err}");
-            Ok((None, Some(timezone)))
+            warn!("Could not parse connection time from {date_str}: {err}");
+            (None, Some(timezone))
         }
     }
 }
 
-/// Parse raw message bytes into a `ResponseMessage`, returning an optional debug string for tracing.
+/// Parse raw message bytes into a `ResponseMessage`.
 ///
 /// Every message frame is `[4-byte BE msg_id][payload]`. When the 4-byte
 /// binary message ID exceeds [`PROTOBUF_MSG_ID`], the payload is
 /// protobuf-encoded; otherwise it is NUL-delimited text. At floor 213 the
 /// text branch is unreachable through production decoders (WSH metadata/
-/// event-data come through it via tests; any TWS-emitted text frame falls
-/// through to the dispatcher catch-all and is skip-classified).
-pub fn parse_raw_message(data: &[u8]) -> (ResponseMessage, Option<String>) {
-    let msg_id = i32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+/// event-data come through it via tests; a TWS-emitted text frame for a type
+/// with a proto decoder raises `Error::UnexpectedWireFormat`, and one with no
+/// decoder at all falls through to the dispatcher catch-all and is skipped).
+///
+/// A body too short to hold the message id yields [`Error::InvalidFrame`]. The
+/// frame readers reject this length before allocating, so production callers
+/// never see it; the guard stays because this is also reached from in-memory
+/// stream fixtures, which supply bodies directly and skip the length prefix
+/// entirely. It used to index straight past the end and panic the dispatcher.
+pub fn parse_raw_message(data: &[u8]) -> Result<ResponseMessage, Error> {
+    let Some((msg_id, payload)) = split_message_id(data) else {
+        return Err(Error::InvalidFrame(format!(
+            "frame body of {} bytes cannot hold a message id",
+            data.len()
+        )));
+    };
 
     if msg_id > PROTOBUF_MSG_ID {
         let real_type = msg_id - PROTOBUF_MSG_ID;
         debug!("<- protobuf msg_id={real_type}");
-        let message = ResponseMessage::from_protobuf(real_type, data[4..].to_vec());
-        (message, None)
+        Ok(ResponseMessage::from_protobuf(real_type, payload.to_vec()))
     } else {
         // Binary message ID, NUL-delimited text payload.
-        let raw_string = String::from_utf8_lossy(&data[4..]).into_owned();
-        debug!("<- {raw_string:?}");
+        let raw = String::from_utf8_lossy(payload);
+        debug!("<- {raw:?}");
         let mut fields = vec![msg_id.to_string()];
-        fields.extend(raw_string.split_terminator('\0').map(|s| s.to_string()));
-        let message = ResponseMessage {
-            i: 0,
-            fields,
-            raw_bytes: None,
-        };
-        (message, Some(raw_string))
+        fields.extend(raw.split_terminator('\0').map(|s| s.to_string()));
+        Ok(ResponseMessage::from_text_fields(fields))
     }
 }
 

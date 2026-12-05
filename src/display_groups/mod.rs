@@ -6,6 +6,7 @@
 //!
 //! When subscribed to a display group, you receive updates whenever the user
 //! changes the contract displayed in that group within TWS.
+//! The groups visible in TWS can also be listed.
 
 pub(crate) mod common;
 
@@ -15,9 +16,19 @@ pub(crate) mod r#async;
 #[cfg(feature = "sync")]
 pub(crate) mod sync;
 
-pub(crate) use common::encoders;
+use common::encoders;
+use serde::{Deserialize, Serialize};
 
-pub use common::DisplayGroupUpdate;
+/// Represents a display group update event from TWS.
+///
+/// When subscribed to a display group, this type is returned whenever the user
+/// changes the contract displayed in that group within TWS.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayGroupUpdate {
+    /// Contract information string (e.g., "265598@SMART")
+    pub contract_info: String,
+}
 
 #[cfg(all(feature = "sync", not(feature = "async")))]
 pub use sync::DisplayGroupSubscription;

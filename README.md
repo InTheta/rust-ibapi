@@ -1,25 +1,25 @@
-[![Build](https://github.com/wboayue/rust-ibapi/workflows/ci/badge.svg)](https://github.com/wboayue/rust-ibapi/actions/workflows/ci.yml)
+[![Build](https://github.com/wboayue/rust-ibapi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/wboayue/rust-ibapi/actions/workflows/ci.yml)
 [![License:MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![crates.io](https://img.shields.io/crates/v/ibapi.svg)](https://crates.io/crates/ibapi)
 [![Documentation](https://img.shields.io/badge/Documentation-green.svg)](https://docs.rs/ibapi/latest/ibapi/)
 [![Coverage Status](https://coveralls.io/repos/github/wboayue/rust-ibapi/badge.png?branch=main)](https://coveralls.io/github/wboayue/rust-ibapi?branch=main)
 
-> **Branch notice:** The `main` branch is the **v3.x** release line. For v2.x maintenance and bug fixes, see the [`v2-stable`](https://github.com/wboayue/rust-ibapi/tree/v2-stable) branch.
-
-## What's new in 3.0
-
-- **Protobuf-only wire format.** v3.0 drops the legacy text protocol and speaks only TWS protobuf. Requires TWS / IB Gateway server version **213 or newer**. Smaller, faster, and version-gated by IB itself — see [`docs/migration-3.0.md`](docs/migration-3.0.md) for the cutover.
-- **API ergonomics overhaul.** Builders for multi-arg subscriptions (`market_data(&contract).subscribe()`, `realtime_bars(&contract).subscribe()`), unified `Subscription<T>` shape with `SubscriptionItem::{Data, Notice}`, typed `OrderStatusKind` (was magic-string `String`), globally-routed `Client::notice_stream()` for unsolicited notices, and consistent sync/async surfaces. See the [migration guide](docs/migration-3.0.md) for the before/after on every breaking change.
-
 ## Introduction
 
-This library provides a comprehensive Rust implementation of the Interactive Brokers [TWS API](https://ibkrcampus.com/campus/ibkr-api-page/twsapi-doc/), offering a robust and user-friendly interface for TWS and IB Gateway. Designed with performance and simplicity in mind, `ibapi` is a good fit for automated trading systems, market analysis, real-time data collection and portfolio management tools.
+An unofficial Rust client for the Interactive Brokers [TWS API](https://ibkrcampus.com/campus/ibkr-api-page/twsapi-doc/), with async (Tokio) and blocking clients for TWS and IB Gateway.
 
-With this fully featured API, you can retrieve account information, access real-time and historical market data, manage orders, perform market scans, and access news and Wall Street Horizons (WSH) event data. Future updates will focus on bug fixes, maintaining parity with the official API, and enhancing usability.
+Use it to retrieve account information, request real-time and historical market data, place and monitor orders, run market scans, and read news and Wall Street Horizon (WSH) event data. Contract builders check required fields at compile time, subscriptions cancel themselves when dropped, and the client reconnects automatically after a dropped connection.
+
+> **📚 Migrating?**
+> - [v5.x → v6.0](docs/migration-6.0.md)
+> - [v4.x → v5.0](docs/migration-5.0.md)
+> - [v3.x → v4.x](docs/migration-4.0.md)
+> - [v2.x → v3.0](docs/migration-3.0.md): `Subscription` shape and notification handling
+> - [v1.x → v2.0](MIGRATION.md)
 
 ## Sync/Async Architecture
 
-rust-ibapi ships both asynchronous (Tokio) and blocking (threaded) clients. The async client is enabled by default; opt into the blocking client with the `sync` feature and use both together when you need to mix execution models.
+The async client is enabled by default; opt into the blocking client with the `sync` feature and use both together when you need to mix execution models.
 
 - **async** *(default)*: Non-blocking client using Tokio tasks and broadcast channels. Available as `ibapi::Client`.
 - **sync**: Blocking client using crossbeam channels. Available as `ibapi::client::blocking::Client` (or `ibapi::Client` when `async` is disabled).
@@ -28,51 +28,27 @@ Add to your `Cargo.toml`:
 
 ```toml
 # Async only (default features)
-ibapi = "3.3"
+ibapi = "6.1"
 
 # Blocking only
-ibapi = { version = "3.3", default-features = false, features = ["sync"] }
+ibapi = { version = "6.1", default-features = false, features = ["sync"] }
 
 # Async + blocking together
-ibapi = { version = "3.3", default-features = false, features = ["sync", "async"] }
+ibapi = { version = "6.1", default-features = false, features = ["sync", "async"] }
 ```
 
-```bash
-# Async client (default configuration)
-cargo test
-cargo run --example async_connect
-
-# Blocking client only
-cargo test --no-default-features --features sync
-
-# Validate both clients together
-cargo test --all-features
-```
-
-When both features are enabled, import the blocking types explicitly:
+When both features are enabled, `ibapi::Client` is the async client; alias the blocking one to use both in the same module:
 
 ```rust
-use ibapi::Client;                    // async client
-use ibapi::client::blocking::Client;  // blocking client
+use ibapi::Client;                                     // async client
+use ibapi::client::blocking::Client as BlockingClient; // blocking client
 ```
-
-> **📚 Migrating?** See the [v2.x → v3.0 guide](docs/migration-3.0.md) for the new `Subscription` shape and notification handling, or the [v1.x → v2.0 guide](MIGRATION.md) for the older transition.
-
-If you encounter any issues or require a missing feature, please review the [issues list](https://github.com/wboayue/rust-ibapi/issues) before submitting a new one.
 
 ## Available APIs
 
-The [Client documentation](https://docs.rs/ibapi/latest/ibapi/struct.Client.html) provides comprehensive details on all currently available APIs, including trading, account management, and market data features, along with examples to help you get started.
-
-## Install
-
-**v3.x (this branch):** [crates.io/crates/ibapi](https://crates.io/crates/ibapi) — see the [Sync/Async Architecture](#syncasync-architecture) section above for the Cargo.toml snippets.
-
-**v2.x (stable):** earlier `2.x` releases are still on [crates.io/crates/ibapi](https://crates.io/crates/ibapi). Maintenance lives on the [`v2-stable`](https://github.com/wboayue/rust-ibapi/tree/v2-stable) branch.
+The [Client documentation](https://docs.rs/ibapi/latest/ibapi/struct.Client.html) lists every available API, covering trading, account management, and market data, with examples.
 
 ## Examples
-
-These examples demonstrate key features of the `ibapi` API.
 
 ### Connecting to TWS
 
@@ -107,7 +83,7 @@ async fn main() {
 
 ### Creating Contracts
 
-The library provides a powerful type-safe contract builder API. Here's how to create a stock contract for TSLA:
+Contracts are built with a type-safe builder. Here's how to create a stock contract for TSLA:
 
 ```rust
 use ibapi::prelude::*;
@@ -122,18 +98,18 @@ let contract = Contract::stock("7203")
     .build();
 ```
 
-The builder API provides type-safe construction for all contract types with compile-time validation:
+Required fields are checked at compile time for all contract types:
 
 ```rust
 // Options - required fields enforced at compile time
 let option = Contract::call("AAPL")
     .strike(150.0)
     .expires_on(2024, 12, 20)
-    .build();
+    .build()?; // Err if the strike isn't positive and finite
 
-// Futures with convenience methods
+// Futures: the next quarterly month (ES lists Mar/Jun/Sep/Dec)
 let futures = Contract::futures("ES")
-    .front_month()  // Next expiring contract
+    .next_quarter()
     .build();
 
 // Forex pairs
@@ -144,7 +120,7 @@ let treasury = Contract::bond_cusip("912810RN0");
 let euro_bond = Contract::bond_isin("DE0001102309");
 ```
 
-See the [Contract Builder Guide](docs/contract-builder.md) for comprehensive documentation on all contract types.
+See the [Contract Builder Guide](docs/contract-builder.md) for documentation on all contract types.
 
 For a complete list of contract attributes, explore the [Contract documentation](https://docs.rs/ibapi/latest/ibapi/contracts/struct.Contract.html).
 
@@ -154,6 +130,7 @@ For a complete list of contract attributes, explore the [Contract documentation]
 
 ```rust
 use time::macros::datetime;
+use ibapi::client::blocking::Client;
 use ibapi::prelude::*;
 
 fn main() {
@@ -210,7 +187,7 @@ async fn main() {
 }
 ```
 
-### Requesting Realtime Market Data
+### Requesting Real-Time Market Data
 
 These examples use `iter_data()` (sync) / `filter_data()` (async) to focus on bars; per-subscription notices are filtered (and logged at `warn!`). See [Handling notifications](#handling-notifications) for the pattern when you also want to observe `Notice` items.
 
@@ -254,7 +231,7 @@ async fn main() {
 
     // Request real-time bars data for AAPL with 5-second intervals
     let contract = Contract::stock("AAPL").build();
-    let mut subscription = client
+    let subscription = client
         .realtime_bars(&contract)
         .trading_hours(TradingHours::Extended)
         .subscribe()
@@ -271,9 +248,11 @@ async fn main() {
 }
 ```
 
-In both examples, the request for realtime bars returns a [Subscription](https://docs.rs/ibapi/latest/ibapi/struct.Subscription.html) that can be used as an iterator (sync) or stream (async). The subscription is automatically cancelled when it goes out of scope.
+In both examples, the request for realtime bars returns a [Subscription](https://docs.rs/ibapi/latest/ibapi/subscriptions/struct.Subscription.html) that can be used as an iterator (sync) or stream (async). The subscription is automatically cancelled when it goes out of scope.
 
 #### Non-blocking Iteration (Sync)
+
+Continuing from the sync example above, `try_iter_data()` polls without blocking. It yields `None` both while nothing new is queued and once the stream can yield nothing more; `is_terminated()` distinguishes between the two:
 
 ```rust
 use std::time::Duration;
@@ -291,31 +270,7 @@ loop {
 }
 ```
 
-Explore the [Subscription documentation](https://docs.rs/ibapi/latest/ibapi/struct.Subscription.html) for more details.
-
-#### One-Shot Snapshot
-
-For a single snapshot rather than a streaming subscription, `snapshot_once(timeout)` requests snapshot mode, collects the ticks until the snapshot completes (or the timeout elapses), and returns them as a `Vec<TickTypes>` — no hand-written collect loop. The same `collect_for` / `collect_until` terminals are available on any `Subscription<T>`.
-
-```rust
-use ibapi::client::blocking::Client;
-use ibapi::prelude::*;
-use std::time::Duration;
-
-fn main() {
-    let client = Client::connect("127.0.0.1:4002", 100).expect("connection to TWS failed!");
-    let contract = Contract::stock("AAPL").build();
-
-    let ticks = client
-        .market_data(&contract)
-        .snapshot_once(Duration::from_secs(5))
-        .expect("snapshot request failed!");
-
-    for tick in ticks {
-        println!("tick: {tick:?}");
-    }
-}
-```
+#### Multiple Subscriptions
 
 Since subscriptions can be converted to iterators, it is easy to iterate over multiple contracts.
 
@@ -354,13 +309,45 @@ fn main() {
 ```
 > **Note:** When using `zip`, the iteration will stop if either subscription ends. For independent processing, consider handling each subscription separately.
 
+#### One-Shot Snapshot
+
+For a single snapshot rather than a streaming subscription, `fetch_snapshot(timeout)` requests snapshot mode, collects the ticks until the snapshot completes, and returns them as a `Vec<TickTypes>` — no hand-written collect loop. A rejection (such as 354, no market data permission) or a snapshot that doesn't end within `timeout` is an `Err`. TWS ends a snapshot itself within about 11 s (an option, live), so give `timeout` more than that. `Quote::from_ticks` folds them into one value (bid, ask, last, sizes, volume, greeks); on a streaming subscription, `quote.apply(&tick)` keeps a `Quote` current.
+
+```rust
+use ibapi::client::blocking::Client;
+use ibapi::prelude::*;
+use std::time::Duration;
+
+fn main() {
+    let client = Client::connect("127.0.0.1:4002", 100).expect("connection to TWS failed!");
+    let contract = Contract::stock("AAPL").build();
+
+    let ticks = client
+        .market_data(&contract)
+        .fetch_snapshot(Duration::from_secs(15))
+        .expect("snapshot request failed!");
+
+    let quote = Quote::from_ticks(&ticks);
+    println!("bid {:?} ask {:?} last {:?}", quote.bid, quote.ask, quote.last);
+}
+```
+
+#### Collecting Results
+
+Any `Subscription<T>` can also be collected without a loop: `collect_for(timeout)` returns whatever arrived in time, and `collect_until(timeout, stop)` returns early once the `stop` predicate accepts the items collected so far. If the stream ends with an error first, such as a TWS rejection, both return a `CollectError` holding the error and the items read before it (see the [6.0 migration guide](docs/migration-6.0.md#collect_for-and-collect_until-return-a-terminal-error-with-the-rows)). For requests that end, such as contract details, `collect_to_end_within(timeout)` collects the whole result or fails with `Error::Timeout`.
+
+Requests that return a value rather than a subscription, such as `historical_data(..).fetch()` or `head_timestamp`, are bounded client-wide instead: such a request that TWS hasn't answered in time fails with `Error::Timeout`. The bound is 30 minutes for historical downloads (bars, ticks, histograms, `head_timestamp`, schedules, news headlines) and 30 seconds for the rest; `Client::builder().one_shot_timeout(duration)` sets one bound for all, and `no_one_shot_timeout()` lets requests answered on their own request id wait without a limit (see the [6.0 migration guide](docs/migration-6.0.md#request-id-one-shots-time-out-by-default-30-s-for-a-lookup-30-minutes-for-a-download)).
+
+Explore the [Subscription documentation](https://docs.rs/ibapi/latest/ibapi/subscriptions/struct.Subscription.html) for more details.
+
 ### Placing Orders
 
-For a comprehensive guide on all supported order types and their usage, see the [Order Types Guide](docs/order-types.md).
+For all supported order types and their usage, see the [Order Types Guide](docs/order-types.md).
 
 #### Sync Example
 
 ```rust
+use ibapi::client::blocking::Client;
 use ibapi::prelude::*;
 
 pub fn main() {
@@ -382,7 +369,7 @@ pub fn main() {
     let order_id = client.order(&contract)
         .sell(50)
         .limit(150.00)
-        .good_till_cancel()
+        .good_till_canceled()
         .outside_rth()
         .submit()
         .expect("order submission failed!");
@@ -431,11 +418,12 @@ async fn main() {
 
 #### Monitoring Order Updates
 
-For real-time monitoring of order status, executions, and commissions, set up an order update stream before submitting orders:
+For real-time monitoring of order status, executions, and commissions, set up an order update stream before submitting orders. TWS does not replay order events, so updates sent before the stream exists are lost:
 
 ##### Sync Example
 
 ```rust
+use ibapi::client::blocking::Client;
 use ibapi::prelude::*;
 use std::thread;
 use std::sync::Arc;
@@ -463,14 +451,15 @@ fn main() {
                 }
                 Ok(OrderUpdate::OpenOrder(data)) => {
                     println!("Open Order {}: {} {}",
-                             data.order_id, data.order.action, data.contract.symbol);
+                             data.order.order_id, data.order.action, data.contract.symbol);
                 }
                 Ok(OrderUpdate::ExecutionData(exec)) => {
                     println!("Execution: {} shares @ {}",
                              exec.execution.shares, exec.execution.price);
                 }
-                Ok(OrderUpdate::CommissionReport(report)) => {
-                    println!("Commission: ${}", report.commission);
+                Ok(OrderUpdate::OrderBound(binding)) => println!("Order binding: {binding:?}"),
+                Ok(OrderUpdate::CommissionAndFeesReport(report)) => {
+                    println!("Commission: ${}", report.commission_and_fees);
                 }
                 Err(e) => {
                     eprintln!("order update stream error: {e:?}");
@@ -528,14 +517,15 @@ async fn main() {
                 }
                 Ok(OrderUpdate::OpenOrder(data)) => {
                     println!("Open Order {}: {} {}",
-                             data.order_id, data.order.action, data.contract.symbol);
+                             data.order.order_id, data.order.action, data.contract.symbol);
                 }
                 Ok(OrderUpdate::ExecutionData(exec)) => {
                     println!("Execution: {} shares @ {}",
                              exec.execution.shares, exec.execution.price);
                 }
-                Ok(OrderUpdate::CommissionReport(report)) => {
-                    println!("Commission: ${}", report.commission);
+                Ok(OrderUpdate::OrderBound(binding)) => println!("Order binding: {binding:?}"),
+                Ok(OrderUpdate::CommissionAndFeesReport(report)) => {
+                    println!("Commission: ${}", report.commission_and_fees);
                 }
                 Err(e) => {
                     eprintln!("Error: {:?}", e);
@@ -571,27 +561,26 @@ The order update stream provides real-time notifications for:
 - **OrderStatus**: Status changes typed as [`OrderStatusKind`](https://docs.rs/ibapi/latest/ibapi/orders/enum.OrderStatusKind.html) (`Submitted`, `Filled`, `Cancelled`, …) with `is_active()` / `is_terminal()` helpers
 - **OpenOrder**: Order details when opened or modified
 - **ExecutionData**: Fill notifications with price and quantity
-- **CommissionReport**: Commission charges for executions
+- **OrderBound**: Binding of an API order ID to a TWS permanent ID
+- **CommissionAndFeesReport**: Commission charges for executions
 
-Per-order TWS warnings (e.g. quote-throttling 2100 codes scoped to an order) flow through `SubscriptionItem::Notice` on the per-order subscription returned by `place_order`, not through `OrderUpdate`. See [Handling notifications](#handling-notifications).
+Per-order TWS warnings (e.g. quote-throttling codes in the 2100 band scoped to an order) are not delivered through `OrderUpdate`.
+
+They arrive as `SubscriptionItem::Notice` only on the subscription returned by the lower-level `client.place_order(order_id, &contract, &order)`; `submit()` returns just the order ID and does not expose them. See [Handling notifications](#handling-notifications).
 
 ## Handling notifications
 
-TWS emits two flavors of notification alongside subscription data:
+TWS emits two flavors of notification alongside subscription data. Routing depends on whether a notice carries a `request_id`, not on its code alone:
 
-- **Per-subscription notices** — warning codes 2100..=2169 and order-cancel code
-  202 carry a `request_id` that maps back to a specific subscription. They arrive
-  on that subscription as `SubscriptionItem::Notice(_)`; the stream stays open.
-- **Globally routed notices** — connectivity codes 1100/1101/1102 and farm-status
-  codes (2104/2105/2106/2107/2108) have no `request_id`. They are not delivered
-  to any subscription; subscribe via [`Client::notice_stream()`](https://docs.rs/ibapi/latest/ibapi/struct.Client.html#method.notice_stream) instead.
+- **Per-subscription notices** — warnings in the 2100..=2199 band and order-cancel code 202 that carry a `request_id` mapping back to a specific subscription. They arrive on that subscription as `SubscriptionItem::Notice(_)`; the stream stays open.
+  - **Code 165, "Historical Market Data Service query message"** — a warning on any request: TWS goes on with the query. It reports an empty scan ("no items retrieved", common before regular hours), a bond scan's partial result ("10 out of 18957 items retrieved"), and the data farm connecting before historical bars. A subscription delivers it as `SubscriptionItem::Notice(_)` and stays open.
+- **Globally routed notices** — connectivity codes 1100/1101/1102 and farm-status codes (2103–2108, 2119, 2157, 2158 — inside the 2100 band, but sent without a `request_id`) are not delivered to any subscription; subscribe via [`Client::notice_stream()`](https://docs.rs/ibapi/latest/ibapi/struct.Client.html#method.notice_stream) instead.
 
 ### Per-subscription notices
 
-`Subscription<T>::next()` returns `Option<Result<SubscriptionItem<T>, Error>>`,
-so a single match handles data, notices, and terminal errors:
+`Subscription<T>::next()` returns `Option<Result<SubscriptionItem<T>, Error>>`, so a single match handles data, notices, and terminal errors:
 
-#### Sync example
+#### Sync Example
 
 ```rust
 use ibapi::client::blocking::Client;
@@ -610,13 +599,14 @@ fn main() {
         match item {
             Ok(SubscriptionItem::Data(bar))    => println!("bar: {bar:?}"),
             Ok(SubscriptionItem::Notice(note)) => eprintln!("notice: {note}"),
+            Ok(SubscriptionItem::Gap(gap))     => eprintln!("items missing: {gap}"),
             Err(e)                             => { eprintln!("error: {e}"); break; }
         }
     }
 }
 ```
 
-#### Async example
+#### Async Example
 
 ```rust
 use ibapi::prelude::*;
@@ -636,6 +626,7 @@ async fn main() {
         match item {
             Ok(SubscriptionItem::Data(bar))    => println!("bar: {bar:?}"),
             Ok(SubscriptionItem::Notice(note)) => eprintln!("notice: {note}"),
+            Ok(SubscriptionItem::Gap(gap))     => eprintln!("items missing: {gap}"),
             Err(e)                             => { eprintln!("error: {e}"); break; }
         }
     }
@@ -644,57 +635,22 @@ async fn main() {
 
 ### Filtering vs. observing
 
-Pick the iterator/stream shape based on whether the call site cares about
-notices:
+Pick the iterator/stream shape based on whether the call site cares about notices:
 
 | Want                                  | Sync                            | Async                          |
 |---------------------------------------|---------------------------------|--------------------------------|
-| **Data only** (notices logged at warn) | `subscription.iter_data()` / `next_data()` | `subscription.filter_data()` (then `.next().await`) |
+| **Data only** (notices and gaps logged at warn) | `subscription.iter_data()` / `next_data()` | `subscription.filter_data()` (then `.next().await`) |
 | **Data + notices** (full visibility)   | `subscription.iter()` / `next()` | `subscription.next().await` (matches on `SubscriptionItem`) |
 
-Most call sites (downstream business logic, indicators, paper-trading loops)
-want `iter_data()` / `filter_data()` — notices are observability concerns and
-already log at `warn!`. UI status indicators, custom logging, and audit pipelines
-match on `SubscriptionItem::Data` vs `SubscriptionItem::Notice` directly.
-
-Sync data-only example:
-
-```rust
-use ibapi::client::blocking::Client;
-use ibapi::prelude::*;
-
-fn main() {
-    let client = Client::connect("127.0.0.1:4002", 100).expect("connection failed");
-    let contract = Contract::stock("AAPL").build();
-    let subscription = client
-        .realtime_bars(&contract)
-        .trading_hours(TradingHours::Extended)
-        .subscribe()
-        .expect("realtime bars request failed");
-
-    for bar in subscription.iter_data() {
-        match bar {
-            Ok(bar) => println!("bar: {bar:?}"),
-            Err(e) => {
-                eprintln!("error: {e:?}");
-                break;
-            }
-        }
-    }
-}
-```
+Most call sites (downstream business logic, indicators, paper-trading loops) want `iter_data()` / `filter_data()` — notices are observability concerns and already log at `warn!`. UI status indicators, custom logging, and audit pipelines match on `SubscriptionItem::Data` vs `SubscriptionItem::Notice` directly. A `SubscriptionItem::Gap` says the client lost items from the stream (the consumer fell behind, or the transport reconnected): resync any state built from earlier items.
 
 ### Handshake-time notices
 
-Farm-status codes (2104/2106/2158, etc.) typically arrive *before*
-`Client::connect` returns, so a `notice_stream` registered afterwards will not
-see that initial burst. To capture handshake-time notices — useful for
-connection-state UIs and startup telemetry — use the builder's
-`connect_with_notice_stream` terminal instead of `connect`:
+Farm-status codes typically arrive *before* `Client::connect` returns, so a `notice_stream` registered afterwards will not see that initial burst. To capture handshake-time notices — useful for connection-state UIs and startup telemetry — use the builder's `connect_with_notice_stream` terminal instead of `connect`:
 
 ```rust
 use ibapi::client::blocking::Client;
-use ibapi::ConnectivityStatus;
+use ibapi::notices::{ConnectivityStatus, NoticeEvent};
 
 fn main() {
     let (client, notices) = Client::builder()
@@ -703,14 +659,19 @@ fn main() {
         .connect_with_notice_stream()
         .expect("connection failed");
 
-    for n in notices.iter() {
+    for event in notices.iter() {
+        // The client's own events: a gap (reconnect) or a frame it could not deliver.
+        let NoticeEvent::Notice(n) = event else {
+            println!("client: {event}");
+            continue;
+        };
         match n.connectivity_status() {
-            // Data-farm sub-state, refined from the 2100..=2169 warning band.
+            // Data-farm sub-state, refined from the 2100..=2199 warning band.
             Some(ConnectivityStatus::Ok) => println!("farm online: {n}"),
             Some(ConnectivityStatus::Broken) => println!("farm down: {n}"),
             Some(ConnectivityStatus::Inactive | ConnectivityStatus::Connecting) => println!("farm idle: {n}"),
-            // Connectivity codes 1100/1101/1102 and everything else.
-            None if n.is_system_message() => println!("connectivity: {n}"),
+            // System codes (1100/1101/1102/1104/1300) and everything else.
+            None if n.is_system_message() => println!("system: {n}"),
             None => println!("notice: {n}"),
         }
     }
@@ -718,19 +679,16 @@ fn main() {
 }
 ```
 
-The pre-bound stream survives auto-reconnects (the broadcaster lives on
-`Connection`, not on the bus), so a single subscription covers both paths.
-For runtime-only unrouted notices once the client is up, you can also call
-[`Client::notice_stream`](https://docs.rs/ibapi/latest/ibapi/struct.Client.html#method.notice_stream)
-post-connect — both subscribe to the same broadcaster.
+The stream survives auto-reconnects and receives the same notices as [`Client::notice_stream`](https://docs.rs/ibapi/latest/ibapi/struct.Client.html#method.notice_stream), which you can call after connecting instead if you don't need the handshake burst.
 
 ## Multi-Threading
 
-The [Client](https://docs.rs/ibapi/latest/ibapi/struct.Client.html) can be shared between threads to support concurrent operations. The following example demonstrates valid multi-threaded usage of [Client](https://docs.rs/ibapi/latest/ibapi/struct.Client.html).
+The [Client](https://docs.rs/ibapi/latest/ibapi/struct.Client.html) can be shared between threads with `Arc`:
 
 ```rust
 use std::sync::Arc;
 use std::thread;
+use ibapi::client::blocking::Client;
 use ibapi::prelude::*;
 
 fn main() {
@@ -767,12 +725,13 @@ fn main() {
 }
 ```
 
-Some TWS API calls do not have a unique request ID and are mapped back to the initiating request by message type instead. Since the message type is not unique, concurrent requests of the same message type (if not synchronized by the application) may receive responses for other requests of the same message type. [Subscriptions](https://docs.rs/ibapi/latest/ibapi/client/struct.Subscription.html) using shared channels are tagged with the [SharesChannel](https://docs.rs/ibapi/latest/ibapi/client/trait.SharesChannel.html) trait to highlight areas that the application may need to synchronize.
+Some TWS API calls have no request ID, so their responses are routed by message type. Every live subscription for a message type receives every response of that type: concurrent requests of the same kind, or of kinds that share response types such as `open_orders` and `all_open_orders`, see each other's responses, and nothing identifies which request caused which response.
 
-To avoid this issue, you can use a model of one client per thread. This ensures that each client instance handles only its own messages, reducing potential conflicts:
+Either serialize those requests yourself, or give each thread its own client. Each client needs a distinct client ID and receives only the responses to its own requests:
 
 ```rust
 use std::thread;
+use ibapi::client::blocking::Client;
 use ibapi::prelude::*;
 
 fn main() {
@@ -808,11 +767,15 @@ fn main() {
 }
 ```
 
-In this model, each client instance handles only the requests it initiates, improving the reliability of concurrent operations.
-
 ## Fault Tolerance
 
-The API will automatically attempt to reconnect to the TWS server if a disconnection is detected. The API will attempt to reconnect up to 20 times using a Fibonacci backoff strategy. In some cases, it will retry the request in progress. When receiving responses via a `Subscription`, the application may need to handle retries manually. In v3.x, terminal errors surface as `Some(Err(_))` from `Subscription::next()` (no separate `error()` accessor); inspect the error and decide whether to resubscribe:
+When the connection drops, the client:
+
+- reconnects up to 20 times with Fibonacci backoff (configurable with `ClientBuilder::max_reconnect_attempts` and `ClientBuilder::reconnect_forever`);
+- retries one-shot requests that are safe to repeat, such as `server_time` and `managed_accounts`;
+- re-sends the market data type set with `switch_market_data_type`, since TWS does not keep it across reconnects.
+
+Subscriptions are not resumed. A stream open when the connection drops ends right away, before the reconnect, with `Some(Err(Error::ConnectionReset))` from `Subscription::next()`. Wait for the reconnect with `Client::wait_connected`, then resubscribe; `wait_connected` returns `Error::ConnectionFailed` once the reconnect gives up:
 
 ```rust
 use ibapi::client::blocking::Client;
@@ -823,35 +786,62 @@ fn main() {
     let contract = Contract::stock("AAPL").build();
 
     'outer: loop {
-        let subscription = client
-            .realtime_bars(&contract)
-            .trading_hours(TradingHours::Extended)
-            .subscribe()
-            .expect("realtime bars request failed!");
+        // Waits out a reconnect in progress; fails only once the client gave
+        // up (ConnectionFailed) or was shut down (Shutdown).
+        if let Err(e) = client.wait_connected() {
+            eprintln!("connection gone: {e}");
+            return;
+        }
+
+        let subscription = match client.realtime_bars(&contract).trading_hours(TradingHours::Extended).subscribe() {
+            Ok(subscription) => subscription,
+            // Dropped again before the request went out: wait again.
+            Err(e) if e.is_connection_lost() => continue,
+            Err(e) => {
+                eprintln!("realtime bars request failed: {e}");
+                return;
+            }
+        };
 
         for item in &subscription {
             match item {
                 Ok(SubscriptionItem::Data(bar)) => println!("bar: {bar:?}"),
                 Ok(SubscriptionItem::Notice(note)) => eprintln!("notice: {note}"),
+                Ok(SubscriptionItem::Gap(gap)) => eprintln!("items missing: {gap}"),
                 Err(e) if e.is_connection_lost() => {
-                    eprintln!("Connection lost. Retrying stream...");
+                    eprintln!("Connection lost. Resubscribing after the reconnect...");
                     continue 'outer;
                 }
-                // Everything else — including terminal ConnectionFailed (reconnect
-                // exhausted) — is not recoverable here, so stop.
                 Err(e) => {
                     eprintln!("error: {e}");
-                    break 'outer;
+                    return;
                 }
             }
         }
-        break;
+        return;
     }
 }
 ```
 
+## Supported Versions
+
+We support the current major release and the one before it.
+
+| Version | Branch | Support |
+|---|---|---|
+| 6.x | `main` | Features and fixes |
+| 5.x | `release/5.x` | Critical fixes |
+| ≤ 4.x | — | Not maintained |
+
+Critical fixes cover security issues, data loss or corruption, and order-handling bugs (wrong
+side, size or price). When a new major ships, the outgoing major moves to critical fixes on its
+own `release/` branch and the one before it is no longer maintained. For example, when 7.0
+ships, 6.x moves to `release/6.x` and 5.x is not maintained.
+
 ## Contributions
 
-We welcome contributions of all kinds. Feel free to propose new ideas, share bug fixes, or enhance the documentation. If you'd like to contribute, please start by reviewing our [contributor documentation](https://github.com/wboayue/rust-ibapi/blob/main/CONTRIBUTING.md).
+We welcome contributions of all kinds: new ideas, bug fixes, or documentation improvements. If you'd like to contribute, please start by reviewing our [contributor documentation](https://github.com/wboayue/rust-ibapi/blob/main/CONTRIBUTING.md).
+
+If you encounter a bug or require a missing feature, please review the [issues list](https://github.com/wboayue/rust-ibapi/issues) before submitting a new one.
 
 For questions or discussions about contributions, feel free to open an issue or reach out via our [GitHub discussions page](https://github.com/wboayue/rust-ibapi/discussions).

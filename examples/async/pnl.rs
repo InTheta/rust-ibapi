@@ -3,12 +3,11 @@
 //!
 //! To run this example:
 //! ```bash
-//! cargo run --features async --example async_pnl
+//! cargo run --example async_pnl
 //! ```
 //!
 //! Make sure TWS or IB Gateway is running with API connections enabled
 
-use ibapi::accounts::types::AccountId;
 use ibapi::prelude::*;
 use std::env;
 
@@ -31,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Request PnL updates
     println!("\nRequesting PnL updates for account {account}...");
-    let subscription = client.pnl(&AccountId(account.clone()), None).await?;
+    let subscription = client.pnl(&account).subscribe().await?;
 
     // Process PnL updates
     println!("Waiting for PnL updates (press Ctrl+C to stop)...");
@@ -39,7 +38,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     while let Some(result) = subscription.next().await {
         match result {
             Ok(pnl_update) => {
-                print!("PnL Update - Daily: ${:.2}", pnl_update.daily_pnl);
+                print!("PnL Update");
+
+                if let Some(daily) = pnl_update.daily_pnl {
+                    print!(" - Daily: ${daily:.2}");
+                }
 
                 if let Some(unrealized) = pnl_update.unrealized_pnl {
                     print!(", Unrealized: ${unrealized:.2}");

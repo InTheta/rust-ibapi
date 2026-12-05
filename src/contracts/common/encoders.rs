@@ -90,28 +90,12 @@ pub(crate) fn encode_calculate_implied_volatility(
     ))
 }
 
-pub(crate) fn encode_cancel_option_computation(message_type: OutgoingMessages, request_id: i32) -> Result<Vec<u8>, Error> {
-    use crate::messages::encode_protobuf_message;
-    use prost::Message;
-    match message_type {
-        OutgoingMessages::CancelOptionPrice => {
-            let request = crate::proto::CancelCalculateOptionPrice { req_id: Some(request_id) };
-            Ok(encode_protobuf_message(
-                OutgoingMessages::CancelOptionPrice as i32,
-                &request.encode_to_vec(),
-            ))
-        }
-        OutgoingMessages::CancelImpliedVolatility => {
-            let request = crate::proto::CancelCalculateImpliedVolatility { req_id: Some(request_id) };
-            Ok(encode_protobuf_message(
-                OutgoingMessages::CancelImpliedVolatility as i32,
-                &request.encode_to_vec(),
-            ))
-        }
-        _ => Err(Error::InvalidArgument(format!(
-            "unexpected message type for cancel option computation: {message_type:?}"
-        ))),
-    }
+pub(crate) fn encode_cancel_option_price(request_id: i32) -> Result<Vec<u8>, Error> {
+    crate::proto::encoders::encode_cancel_by_id!(request_id, CancelCalculateOptionPrice, OutgoingMessages::CancelOptionPrice)
+}
+
+pub(crate) fn encode_cancel_implied_volatility(request_id: i32) -> Result<Vec<u8>, Error> {
+    crate::proto::encoders::encode_cancel_by_id!(request_id, CancelCalculateImpliedVolatility, OutgoingMessages::CancelImpliedVolatility)
 }
 
 pub(crate) fn encode_cancel_contract_data(request_id: i32) -> Result<Vec<u8>, Error> {
@@ -121,7 +105,7 @@ pub(crate) fn encode_cancel_contract_data(request_id: i32) -> Result<Vec<u8>, Er
 pub(in crate::contracts) fn encode_request_option_chain(
     request_id: i32,
     symbol: &str,
-    exchange: &str,
+    fut_fop_exchange: Option<&str>,
     security_type: SecurityType,
     contract_id: i32,
 ) -> Result<Vec<u8>, Error> {
@@ -130,7 +114,7 @@ pub(in crate::contracts) fn encode_request_option_chain(
     let request = crate::proto::SecDefOptParamsRequest {
         req_id: Some(request_id),
         underlying_symbol: Some(symbol.to_string()),
-        fut_fop_exchange: Some(exchange.to_string()),
+        fut_fop_exchange: fut_fop_exchange.map(str::to_string),
         underlying_sec_type: Some(security_type.to_string()),
         underlying_con_id: Some(contract_id),
     };
@@ -140,6 +124,6 @@ pub(in crate::contracts) fn encode_request_option_chain(
     ))
 }
 
-// Encoder coverage lives end-to-end in `contracts/{sync,async}/tests.rs`
-// (via `assert_request<B>`) and in `stream_decoders::test_cancel_messages`
+// Encoder coverage lives end-to-end in `contracts/{sync,async}_tests.rs`
+// (via `assert_request<B>`) and in their `cancel_messages`
 // (option-computation cancel dispatch).

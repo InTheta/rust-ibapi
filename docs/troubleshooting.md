@@ -4,33 +4,21 @@ Common issues and solutions when using rust-ibapi.
 
 ## Build & Compilation Issues
 
-### No Feature Specified
+### No Client Feature Enabled
 
 **Error:**
 ```
-error: no feature specified. Enable either 'sync' or 'async' feature
+error: You must enable at least one of the 'sync' or 'async' features to use this crate.
 ```
 
 **Solution:**
-If you've disabled default features, add one back explicitly:
-```bash
-cargo build --features sync
+Default features are off and neither client is enabled. In a dependency, add one back in `Cargo.toml`:
+```toml
+ibapi = { version = "6.1", default-features = false, features = ["async"] }
 # OR
-cargo build --features async
+ibapi = { version = "6.1", default-features = false, features = ["sync"] }
 ```
-
-### Mutually Exclusive Features
-
-**Error:**
-```
-error: features 'sync' and 'async' are mutually exclusive
-```
-
-**Solution:**
-Update to the latest `rust-ibapi`—current releases allow both features to be enabled together. If you still see this error, ensure `Cargo.lock` is refreshed:
-```bash
-cargo update -p ibapi
-```
+When building this repository with `--no-default-features`, add `--features sync` or `--features async` to the command.
 
 ## Connection Issues
 
@@ -65,51 +53,152 @@ Configure IB Gateway/TWS:
 4. Disable **"Read-Only API"** if you need to place orders
 5. Set **Master API client ID** if needed
 
-### Connection Timeout
+### Client ID Already in Use
 
 **Error:**
 ```
-Error: Connection timeout
+Error: ClientIdInUse { client_id: 100 }
+client id 100 is already in use by another connection
+```
+
+TWS allows one connection per client id. It answers a second one with error 326 and closes the socket.
+
+**Solutions:**
+1. Connect with a different client id, or close the other connection (another process, or a client you didn't drop)
+2. Match on `Error::ClientIdInUse` to retry with another id
+
+After a dropped connection, TWS can keep the old session until it notices the socket is dead. The automatic reconnect retries 326 for that reason. If its attempts run out, the client fails with `ConnectionFailed`, and the error log names the cause.
+
+### Paper Trading Disclaimer Not Accepted
+
+**Error:**
+```
+Error: PaperDisclaimerNotAccepted
+the paper trading disclaimer has not been accepted in TWS (notice 10141); accept it there, or wait for TWS to finish starting
+```
+
+A paper TWS sends notice 10141 during the handshake, then resets the socket, until it takes API
+sessions. A restarting paper TWS sent it for under 15 s; after a weekend restart one showed its
+disclaimer dialog and sent it on every attempt until a person accepted it.
+
+**Solutions:**
+1. Accept the paper trading disclaimer in TWS
+2. Start the client with `ClientBuilder::connect_retry_for`, which retries it (and a refused port)
+   while TWS starts
+
+The automatic reconnect retries 10141 like any failure. If its attempts run out, the client fails with `ConnectionFailed`, and the error log names the cause.
+
+### Gateway Maintenance Windows
+
+**Symptom:** the TCP connect succeeds but `Client::connect` fails after 30 seconds with
+`Error::Io` of kind `TimedOut` ("no startup reply from TWS within 30s"). An automatic reconnect
+during the window fails the same way on each attempt.
+
+IB restarts its servers daily. During the window the gateway process still accepts TCP, but it
+doesn't answer the API handshake.
+
+| Region | Daily (Sun–Fri) |
+|---|---|
+| North America | 00:15 – 01:45 ET |
+| Europe | 06:25 – 07:45 CET |
+| Asia-Pacific | 04:45 – 06:05 HKT and 20:15 – 21:15 HKT |
+
+Weekend maintenance, all regions: Friday 23:00 ET – Saturday 03:00 ET.
+
+**Solutions:**
+1. Check the clock against the table, and wait out the window
+2. If the gateway stays silent after the window, restart it; it can stay wedged after a reset
+3. If you connect through an SSH tunnel, the local port accepts TCP even when the remote gateway is down: `lsof -nP -iTCP:4002 -sTCP:LISTEN` shows `ssh`, not `java`
+
+### Connection Timeout
+
+**Error** (`Error::Io`, kind `TimedOut`):
+```
+no startup reply from TWS within 30s
 ```
 
 **Solutions:**
 1. Check firewall settings
 2. Verify IB Gateway/TWS is accepting connections
 3. Ensure correct IP address (usually 127.0.0.1 for local)
-4. Try increasing connection timeout in code
+4. Check for a [maintenance window](#gateway-maintenance-windows). The 30-second wait for each startup reply is fixed; no setting lengthens it
 
-### Unrecognized Timezone From IB Gateway
+## Time Zones
 
-**Error:**
+<!-- Anchor #gateway-time-zone is linked from Client::time_zone (sync + async),
+register_timezone_alias and Error::UnsupportedTimeZone; keep the heading. -->
+### Gateway Time Zone
+
+IB Gateway reports times as a wall-clock reading plus a zone name, such as
+`20261009 10:00:00 US/Eastern`. The crate resolves the name to an IANA zone to
+turn the reading into an instant. The zone is used in three places:
+
+| Where | Zone name comes from | If the name is unrecognized |
+|---|---|---|
+| `Client::time_zone()`, `Client::connection_time()` | the connection handshake (the gateway host's OS locale) | both `None`, warning logged at connect; the connection succeeds |
+| `HistoricalDataEnd` start/end | each timestamp, when the gateway sends instrument time zone (the default) | `Error::UnsupportedTimeZone` |
+| `HistoricalSchedule` sessions | the schedule's `time_zone` field | `Error::UnsupportedTimeZone` |
+
+`Client::time_zone()` returns an `ibapi::Tz`; with `use ibapi::TimeZone`, `tz.name()` gives the
+IANA name.
+
+It is not used anywhere else. Historical request end dates are always sent in
+UTC, and bar and tick timestamps arrive as epoch seconds. Text time fields such
+as `Execution::time` and `OrderState::completed_time` are passed through as the
+gateway sent them, not parsed. `Client::time_zone()` is informational: the crate
+never converts your data with it.
+
+Setting the gateway's "Send instrument-specific attributes ... in" option to
+UTC format makes `HistoricalDataEnd` timestamps zone-less, so they need no lookup.
+Under that setting `Execution::time_utc()` and `OrderState::completed_time_utc()`
+also return the text fields as instants; the fields themselves stay unparsed.
+Under any setting, `Execution::time_parsed()` and `OrderState::completed_time_parsed()`
+return an `ibapi::WireTime`: the instant, or the wall clock and the zone name as the
+gateway sent it, which the crate leaves for you to resolve.
+
+**Lookup order** (first match wins, names are matched exactly):
+1. Aliases you register (`register_timezone_alias`, `IBAPI_TIMEZONE_ALIASES`)
+2. The built-in alias table (non-standard names gateways are known to send, e.g. `BRT`, `China Standard Time`)
+3. Mojibake from a Chinese-locale gateway → `Asia/Shanghai`
+4. IANA names (`America/Sao_Paulo`, `US/Eastern`) and Windows registry ids (`E. South America Standard Time`)
+
+A reading in a daylight-saving fold (clocks went back) takes the earlier
+offset; one in a gap (clocks went forward) is pushed forward by the gap.
+
+### Unrecognized Time Zone
+
+**Symptom:** one of the outcomes in the table above, with this text in the
+connect warning or the error:
 ```
 unrecognized IB Gateway timezone "Some Standard Time"; register a mapping with
 `ibapi::register_timezone_alias("Some Standard Time", "<IANA-name>")` ...
 ```
 
-IB Gateway sends a free-form timezone string from the host machine's OS locale.
-On non-English Windows installations the string may be a Windows TZ name we
-don't recognize, mojibake from a non-UTF-8 locale, or any other label produced
-by the gateway's environment. The crate ships with a built-in mapping table,
-but you can extend it at runtime without rebuilding.
+On non-English Windows the name may be a locale-specific label or mojibake.
+Extend the alias table at runtime without rebuilding:
 
 **Option 1 — programmatic (one mapping at a time):**
 ```rust
-ibapi::register_timezone_alias("Some Standard Time", "America/New_York");
+ibapi::register_timezone_alias("Some Standard Time", "America/New_York")?;
 let client = Client::connect("127.0.0.1:4002", 100).await?;
 ```
 
 Call `register_timezone_alias` before `Client::connect`. User-registered
 aliases override the built-ins, so you can correct a default you disagree
-with as well as add new ones.
+with as well as add new ones. It returns `Error::InvalidArgument`, and stores
+nothing, for an empty name or target, or a target that is not an IANA name or Windows
+registry id (item 4 of the lookup order; a target is not resolved through
+other aliases).
 
 **Option 2 — environment variable (multiple mappings, no code change):**
 ```bash
 export IBAPI_TIMEZONE_ALIASES="Some Standard Time=America/New_York;Other=Europe/Berlin"
-cargo run --example connect
+cargo run --example async_connect
 ```
 
 The format is `name=iana` pairs separated by `;`. Whitespace around tokens is
-trimmed. Malformed entries are logged at warn level and skipped.
+trimmed. Malformed entries, including those whose target `register_timezone_alias`
+would refuse, are logged at warn level and skipped.
 
 To verify a mapping is being applied, run with `RUST_LOG=ibapi::common::timezone=debug`
 and look for `timezone alias matched (registry): ...`.
@@ -142,7 +231,7 @@ Your IB account needs market data subscriptions:
 **Solution:**
 1. Subscribe to real-time data for the exchange
 2. For paper trading, ensure you have paper trading market data enabled
-3. Use `req_market_data_type(MarketDataType::Delayed)` to explicitly request delayed data
+3. Use `client.switch_market_data_type(MarketDataType::Delayed)` to explicitly request delayed data
 
 ## Order Issues
 
@@ -194,7 +283,7 @@ Error: Order rejected - reason: ...
 **Solution:**
 Enable debug logging to see all messages:
 ```bash
-RUST_LOG=debug cargo run --features sync --example your_example
+RUST_LOG=debug cargo run --no-default-features --features sync --example your_example
 ```
 
 ### Slow Performance
@@ -212,26 +301,67 @@ RUST_LOG=debug cargo run --features sync --example your_example
 See detailed communication with TWS:
 ```bash
 # Debug level
-RUST_LOG=debug cargo run --features sync --example your_example
+RUST_LOG=debug cargo run --no-default-features --features sync --example your_example
 
 # Trace level (very verbose)
-RUST_LOG=trace cargo run --features sync --example your_example
+RUST_LOG=trace cargo run --no-default-features --features sync --example your_example
 
 # Only ibapi debug messages
-RUST_LOG=ibapi=debug cargo run --features sync --example your_example
+RUST_LOG=ibapi=debug cargo run --no-default-features --features sync --example your_example
 ```
 
 ### Record TWS Messages
 
-Save all TWS communication for analysis:
+Save all TWS communication for analysis. Each run writes a timestamped
+subdirectory holding one file per message, numbered in the order they crossed
+the wire:
 ```bash
-IBAPI_RECORDING_DIR=/tmp/tws-messages cargo run --features sync --example your_example
+IBAPI_RECORDING_DIR=/tmp/tws-messages cargo run --no-default-features --features sync --example your_example
 
 # View recorded messages
-ls -la /tmp/tws-messages/
-cat /tmp/tws-messages/requests.txt
-cat /tmp/tws-messages/responses.txt
+ls -la /tmp/tws-messages/*/
+xxd /tmp/tws-messages/*/0000-request.msg
 ```
+
+Responses are recorded **after parsing** and re-framed from the parsed message,
+so this is the right tool for "what did TWS say" and the wrong one for "how did
+the bytes arrive". For the latter, see below.
+
+### Capture the Raw Wire (framing problems)
+
+**Symptom:** decoded values are wrong in a structured way — one field
+consistently off, or garbage that still parses — rather than an error. Or a
+`Notice` with code `-5` ("message id … maps to no known type"), or an
+`Error::InvalidFrame`. All three point at the *framing*: a length prefix that
+does not describe the frame behind it, after which every subsequent read starts
+mid-message.
+
+`IBAPI_RECORDING_DIR` cannot diagnose this — it never sees the length prefix,
+which is the corrupted field. `IBAPI_RAW_CAPTURE_DIR` taps the socket below the
+framing instead:
+
+```bash
+IBAPI_RAW_CAPTURE_DIR=/tmp/tws-raw cargo run --example your_example
+```
+
+Each connection produces a pair of files (a reconnect starts a new pair):
+
+- `<stamp>-<n>-inbound-<NNN>.bin` — the inbound stream byte for byte, length
+  prefixes included.
+- `<stamp>-<n>-inbound-<NNN>.idx` — `seq,utc_timestamp,offset,declared_length`
+  per frame, for lining a frame up against timestamps in your own logs.
+
+Walk a capture with the bundled example, which reports the first frame whose
+prefix cannot describe a frame and exits non-zero if it finds one:
+
+```bash
+cargo run --example replay_raw_capture -- /tmp/tws-raw/*-inbound-000.bin
+cargo run --example replay_raw_capture -- --frames /tmp/tws-raw/*-inbound-000.bin  # list every frame
+```
+
+Captures are unredacted wire bytes: they contain your account ids, positions,
+and orders. Treat them like logs of live trading activity before attaching one
+to an issue.
 
 ### Common Debug Patterns
 
@@ -247,7 +377,7 @@ let client = Client::connect("127.0.0.1:4002", 100)
 // Handle specific errors
 match client.place_order(order_id, &contract, &order) {
     Ok(_) => println!("Order placed successfully"),
-    Err(Error::InvalidOrderId) => println!("Invalid order ID"),
+    Err(Error::OrderIdInRequestRange { order_id }) => println!("order id {order_id} is in the request-id range"),
     Err(e) => println!("Order failed: {}", e),
 }
 ```
@@ -264,10 +394,10 @@ match client.place_order(order_id, &contract, &order) {
 **Solution:**
 ```bash
 # Always test both modes locally before pushing
-cargo test --features sync
-cargo test --features async
-cargo clippy --features sync
-cargo clippy --features async
+cargo test
+cargo test --no-default-features --features sync
+cargo clippy
+cargo clippy --no-default-features --features sync
 ```
 
 ## Platform-Specific Issues
@@ -316,7 +446,7 @@ If you're still stuck:
 
 ## Quick Fixes Checklist
 
-- [ ] Using exactly one feature flag (sync OR async)?
+- [ ] Building the feature configuration you meant (`--features sync` alone is sync + async)?
 - [ ] IB Gateway/TWS running?
 - [ ] Correct port number?
 - [ ] API enabled in IB Gateway/TWS?

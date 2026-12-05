@@ -1,231 +1,271 @@
+use std::collections::HashSet;
+
+use super::encoders;
+use crate::builder::ValidationError;
+use crate::client::id_generator::ClientIdManager;
+use crate::client::ids::invalid_order_id;
 use crate::contracts::Contract;
-use crate::orders::Order;
+use crate::orders::OrderId;
+use crate::orders::{OcaType, Order, OrderCancel};
+use crate::protocol::{check_version, ProtocolFeature};
 use crate::{server_versions, Error};
 
-pub(crate) trait VersionedClient {
-    fn check_version(&self, version: i32, message: &str) -> Result<(), Error>;
+/// Checks `order_id` and `order` for sending, then reserves every id the order uses: ids the
+/// client allocates afterwards (`next_order_id`, the order builder's `submit`,
+/// `exercise_options`) start past them. Nothing is reserved for `order` when one of its checks
+/// fails; in a batch ([`prepare_place_orders`]) the orders checked before it stay reserved,
+/// which is harmless: a later allocated id only skips them. The one entry
+/// point for an order id from the caller; every place-order path reaches it through
+/// [`prepare_place_order`].
+pub(crate) fn verify_and_reserve_order_ids(ids: &ClientIdManager, server_version: i32, order_id: OrderId, order: &Order) -> Result<OrderId, Error> {
+    let order_id = verify_order_ids(order_id, order)?;
+    verify_order(server_version, order)?;
+    verify_order_ext_operator(order)?;
+    verify_oca_type(&order.oca_group, order.oca_type)?;
+    ids.raise_order_id(order_id_after(order_id, order));
+    Ok(order_id)
 }
 
-#[cfg(feature = "sync")]
-impl VersionedClient for crate::client::sync::Client {
-    fn check_version(&self, version: i32, message: &str) -> Result<(), Error> {
-        self.check_server_version(version, message)
-    }
+/// [`verify_and_reserve_order_ids`], then encodes the place-order request: the checked id and
+/// the bytes to send. `place_order` and `submit_order` call it directly; the multi-order submits
+/// go through [`prepare_place_orders`].
+pub(crate) fn prepare_place_order(
+    ids: &ClientIdManager,
+    server_version: i32,
+    order_id: OrderId,
+    contract: &Contract,
+    order: &Order,
+) -> Result<(OrderId, Vec<u8>), Error> {
+    let order_id = verify_and_reserve_order_ids(ids, server_version, order_id, order)?;
+    let request = encoders::encode_place_order(order_id.value(), contract, order)?;
+    Ok((order_id, request))
 }
 
-#[cfg(feature = "async")]
-impl VersionedClient for crate::client::r#async::Client {
-    fn check_version(&self, version: i32, message: &str) -> Result<(), Error> {
-        self.check_server_version(version, message)
-    }
-}
-
-// Verifies that Order is properly formed.
-pub(crate) fn verify_order(client: &impl VersionedClient, order: &Order, _order_id: i32) -> Result<(), Error> {
-    let is_bag_order: bool = false; // StringsAreEqual(Constants.BagSecType, contract.SecType)
-
-    if order.scale_init_level_size.is_some() || order.scale_price_increment.is_some() {
-        client.check_version(server_versions::SCALE_ORDERS, "It does not support Scale orders.")?
-    }
-
-    if order.what_if {
-        client.check_version(server_versions::WHAT_IF_ORDERS, "It does not support what-if orders.")?
-    }
-
-    if order.scale_subs_level_size.is_some() {
-        client.check_version(
-            server_versions::SCALE_ORDERS2,
-            "It does not support Subsequent Level Size for Scale orders.",
-        )?
-    }
-
-    if !order.algo_strategy.is_empty() {
-        client.check_version(server_versions::ALGO_ORDERS, "It does not support algo orders.")?
-    }
-
-    if order.not_held {
-        client.check_version(server_versions::NOT_HELD, "It does not support not_held parameter.")?
-    }
-
-    if order.exempt_code != -1 {
-        client.check_version(server_versions::SSHORTX, "It does not support exempt_code parameter.")?
-    }
-
-    if !order.hedge_type.is_empty() {
-        client.check_version(server_versions::HEDGE_ORDERS, "It does not support hedge orders.")?
-    }
-
-    if order.opt_out_smart_routing {
-        client.check_version(
-            server_versions::OPT_OUT_SMART_ROUTING,
-            "It does not support opt_out_smart_routing parameter.",
-        )?
-    }
-
-    if order.delta_neutral_con_id > 0
-        || !order.delta_neutral_settling_firm.is_empty()
-        || !order.delta_neutral_clearing_account.is_empty()
-        || !order.delta_neutral_clearing_intent.is_empty()
-    {
-        client.check_version(
-            server_versions::DELTA_NEUTRAL_CONID,
-            "It does not support delta_neutral parameters: con_id, settling_firm, clearing_account, clearing_intent.",
-        )?
-    }
-
-    if !order.delta_neutral_open_close.is_empty()
-        || order.delta_neutral_short_sale
-        || order.delta_neutral_short_sale_slot > 0
-        || !order.delta_neutral_designated_location.is_empty()
-    {
-        client.check_version(
-            server_versions::DELTA_NEUTRAL_OPEN_CLOSE,
-            "It does not support delta_neutral parameters: open_close, short_sale, short_saleSlot, designated_location",
-        )?
-    }
-
-    if (order.scale_price_increment > Some(0.0))
-        && (order.scale_price_adjust_value.is_some()
-            || order.scale_price_adjust_interval.is_some()
-            || order.scale_profit_offset.is_some()
-            || order.scale_auto_reset
-            || order.scale_init_position.is_some()
-            || order.scale_init_fill_qty.is_some()
-            || order.scale_random_percent)
-    {
-        client.check_version(
-                server_versions::SCALE_ORDERS3,
-                "It does not support Scale order parameters: PriceAdjustValue, PriceAdjustInterval, ProfitOffset, AutoReset, InitPosition, InitFillQty and RandomPercent",
-            )?
-    }
-
-    if is_bag_order && order.order_combo_legs.iter().any(|combo_leg| combo_leg.price.is_some()) {
-        client.check_version(
-            server_versions::ORDER_COMBO_LEGS_PRICE,
-            "It does not support per-leg prices for order combo legs.",
-        )?
-    }
-
-    if order.trailing_percent.is_some() {
-        client.check_version(server_versions::TRAILING_PERCENT, "It does not support trailing percent parameter.")?
-    }
-
-    if !order.algo_id.is_empty() {
-        client.check_version(server_versions::ALGO_ID, "It does not support algo_id parameter")?
-    }
-
-    if !order.scale_table.is_empty() || !order.active_start_time.is_empty() || !order.active_stop_time.is_empty() {
-        client.check_version(
-            server_versions::SCALE_TABLE,
-            "It does not support scale_table, active_start_time nor active_stop_time parameters.",
-        )?
-    }
-
-    if !order.ext_operator.is_empty() {
-        client.check_version(server_versions::EXT_OPERATOR, "It does not support ext_operator parameter")?
-    }
-
-    if order.cash_qty.is_some() {
-        client.check_version(server_versions::CASH_QTY, "It does not support cash_qty parameter")?
-    }
-
-    if !order.mifid2_execution_trader.is_empty() || !order.mifid2_execution_algo.is_empty() {
-        client.check_version(server_versions::DECISION_MAKER, "It does not support MIFID II execution parameters")?
-    }
-
-    if order.dont_use_auto_price_for_hedge {
-        client.check_version(
-            server_versions::AUTO_PRICE_FOR_HEDGE,
-            "It does not support don't use auto price for hedge parameter",
-        )?
-    }
-
-    if order.is_oms_container {
-        client.check_version(server_versions::ORDER_CONTAINER, "It does not support oms container parameter")?
-    }
-
-    if order.discretionary_up_to_limit_price {
-        client.check_version(server_versions::D_PEG_ORDERS, "It does not support D-Peg orders")?
-    }
-
-    if order.use_price_mgmt_algo {
-        client.check_version(server_versions::PRICE_MGMT_ALGO, "It does not support Use Price Management Algo requests")?
-    }
-
-    if order.duration.is_some() {
-        client.check_version(server_versions::DURATION, "It does not support duration attribute")?
-    }
-
-    if order.post_to_ats.is_some() {
-        client.check_version(server_versions::POST_TO_ATS, "It does not support post_to_ats attribute")?
-    }
-
-    if order.auto_cancel_parent {
-        client.check_version(server_versions::AUTO_CANCEL_PARENT, "It does not support auto_cancel_parent attribute")?
-    }
-
-    if !order.advanced_error_override.is_empty() {
-        client.check_version(
-            server_versions::ADVANCED_ORDER_REJECT,
-            "It does not support advanced error override attribute",
-        )?
-    }
-
-    if !order.manual_order_time.is_empty() {
-        client.check_version(server_versions::MANUAL_ORDER_TIME, "It does not support manual order time attribute")?
-    }
-
-    if order.min_trade_qty.is_some()
-        || order.min_compete_size.is_some()
-        || order.compete_against_best_offset.is_some()
-        || order.mid_offset_at_whole.is_some()
-        || order.mid_offset_at_half.is_some()
-    {
-        client.check_version(
-            server_versions::PEGBEST_PEGMID_OFFSETS,
-            "It does not support PEG BEST / PEG MID order parameters: minTradeQty, minCompeteSize, competeAgainstBestOffset, midOffsetAtWhole and midOffsetAtHalf",
-        )?
-    }
-
-    if order.hedge_max_size.is_some() {
-        client.check_version(server_versions::HEDGE_MAX_SIZE, "It does not support hedge_max_size parameter")?
-    }
-
-    Ok(())
-}
-
-// Verifies that Contract is properly formed.
-pub(crate) fn verify_order_contract(client: &impl VersionedClient, contract: &Contract, _order_id: i32) -> Result<(), Error> {
-    if contract
-        .combo_legs
+/// The place-order requests for a batch, each order under the id paired with it, prepared with
+/// [`prepare_place_order`]. Every order is checked and encoded before the caller sends the
+/// first, so an order that fails sends nothing; only sending can then stop partway, which
+/// [`Error::OrdersPartiallySent`] reports. A repeated id fails before any id is reserved: TWS
+/// would apply the later order as a silent modify of the earlier one. The preset attached-order
+/// ids count too, since TWS creates orders under them; `parent_id` does not, since it names
+/// another order. `submit_orders`, and through it the OCA and bracket submits (sync and async),
+/// send through this.
+pub(crate) fn prepare_place_orders<'a>(
+    ids: &ClientIdManager,
+    server_version: i32,
+    orders: &[(OrderId, &'a Contract, &'a Order)],
+) -> Result<Vec<Vec<u8>>, Error> {
+    verify_distinct_order_ids(orders.iter().flat_map(|(order_id, _, order)| {
+        std::iter::once(order_id.value())
+            .chain(order.preset_stop_loss_order_id)
+            .chain(order.preset_profit_taker_order_id)
+    }))?;
+    orders
         .iter()
-        .any(|combo_leg| combo_leg.short_sale_slot != 0 || !combo_leg.designated_location.is_empty())
-    {
-        client.check_version(server_versions::SSHORT_COMBO_LEGS, "It does not support SSHORT flag for combo legs")?
+        .map(|&(order_id, contract, order)| prepare_place_order(ids, server_version, order_id, contract, order).map(|(_, request)| request))
+        .collect()
+}
+
+/// [`ValidationError::InvalidField`] on `OrderId` for the first id that repeats an earlier one.
+fn verify_distinct_order_ids(order_ids: impl IntoIterator<Item = i32>) -> Result<(), Error> {
+    let mut seen = HashSet::new();
+    for order_id in order_ids {
+        if !seen.insert(order_id) {
+            return Err(invalid_order_id(
+                order_id,
+                "each order in a batch, preset attached orders included, needs a distinct id",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Numbers each order from `next_id` and puts it in `oca_group` with `oca_type`, overwriting a
+/// group already set: the orders for `submit_oca_orders` (sync and async). An empty `oca_group`
+/// is [`ValidationError::InvalidField`], returned before any id is taken, since without a group
+/// TWS treats the orders as independent. So is an `oca_type` [`verify_oca_type`] rejects, also
+/// before any id is taken. A group of only whitespace is sent as given: what TWS does with it is
+/// unprobed.
+pub(crate) fn number_oca_orders(
+    oca_group: String,
+    oca_type: OcaType,
+    mut orders: Vec<(Contract, Order)>,
+    mut next_id: impl FnMut() -> i32,
+) -> Result<Vec<(Contract, Order)>, ValidationError> {
+    if oca_group.is_empty() {
+        return Err(ValidationError::InvalidField {
+            field: "Order::oca_group",
+            value: oca_group,
+            reason: "an OCA group needs a name".into(),
+        });
+    }
+    verify_oca_type(&oca_group, oca_type)?;
+    for (_, order) in &mut orders {
+        order.order_id = next_id();
+        order.oca_group = oca_group.clone();
+        order.oca_type = oca_type;
+    }
+    Ok(orders)
+}
+
+/// [`ValidationError::InvalidField`] on `Order::oca_type` when `oca_group` is set and
+/// `oca_type`'s wire code is 0 ([`OcaType::None`], or `Unknown(0)`). The encoder leaves a 0 type
+/// off the wire, and TWS echoes a named group sent with no type as `ReduceWithoutBlock`
+/// (`ocaType` 3; live 2026-12-02, `docs/wire-facts/orders.md#oca-groups`). An order with no group
+/// passes whatever its type, so an order TWS echoed (an empty group with type 3) resends as is.
+/// `OrderBuilder::build` calls it as well as the send paths, so the builder fails with the same error.
+pub(crate) fn verify_oca_type(oca_group: &str, oca_type: OcaType) -> Result<(), ValidationError> {
+    if oca_group.is_empty() || i32::from(oca_type) != 0 {
+        return Ok(());
+    }
+    Err(ValidationError::InvalidField {
+        field: "Order::oca_type",
+        value: format!("{oca_type:?}"),
+        reason: "an OCA group needs a type: TWS echoes an untyped OCA order as ReduceWithoutBlock".into(),
+    })
+}
+
+/// The order ids `order` carries besides its own: the preset attached-order ids, which TWS
+/// creates orders under, and `parent_id` when set, which names an existing order. Reserving the
+/// parent is usually a no-op, since it was reserved when it was sent; when the caller chose it
+/// outside the client, reserving it keeps a later client-allocated id from repeating it. Checking
+/// and reserving both read this list, so a new id field goes here once.
+fn carried_order_ids(order: &Order) -> impl Iterator<Item = i32> {
+    [
+        order.preset_stop_loss_order_id,
+        order.preset_profit_taker_order_id,
+        Some(order.parent_id).filter(|&id| id != 0),
+    ]
+    .into_iter()
+    .flatten()
+}
+
+/// `order_id` as an [`OrderId`], after checking it and every id in [`carried_order_ids`] with
+/// [`OrderId::checked_from_caller`]: below the request-id range, and not `-1`, whose replies
+/// can't route back. Status and errors for the attached orders route by their ids. Order id 0
+/// is [`ValidationError::InvalidField`]: TWS answers it with 10149 "Invalid order id: 0" and
+/// places nothing (live 2026-11-30, `docs/wire-facts/orders.md`).
+fn verify_order_ids(order_id: OrderId, order: &Order) -> Result<OrderId, Error> {
+    if order_id.value() == 0 {
+        return Err(invalid_order_id(0, "TWS rejects order id 0"));
+    }
+    let order_id = order_id.checked_from_caller()?;
+    for id in carried_order_ids(order) {
+        OrderId::from(id).checked_from_caller()?;
+    }
+    Ok(order_id)
+}
+
+/// One past the highest of `order_id` and [`carried_order_ids`]: the lowest id the client may
+/// still allocate after sending `order`. Call after [`verify_order_ids`], which keeps each id
+/// below the request range.
+fn order_id_after(order_id: OrderId, order: &Order) -> OrderId {
+    OrderId::from(carried_order_ids(order).fold(order_id.value(), i32::max)).next()
+}
+
+// Gates whose server version is at or below the connection floor
+// (`PROTOBUF_REST_MESSAGES_3`, 213) are omitted: they always pass, since the
+// handshake rejects older servers.
+const HEDGE_MAX_SIZE: ProtocolFeature = ProtocolFeature::new("hedge max size", server_versions::HEDGE_MAX_SIZE);
+const DEACTIVATE: ProtocolFeature = ProtocolFeature::new("deactivate", server_versions::ADDITIONAL_ORDER_PARAMS_1);
+const POST_ONLY: ProtocolFeature = ProtocolFeature::new("post only", server_versions::ADDITIONAL_ORDER_PARAMS_1);
+const ALLOW_PRE_OPEN: ProtocolFeature = ProtocolFeature::new("allow pre-open", server_versions::ADDITIONAL_ORDER_PARAMS_1);
+const IGNORE_OPEN_AUCTION: ProtocolFeature = ProtocolFeature::new("ignore open auction", server_versions::ADDITIONAL_ORDER_PARAMS_1);
+const ROUTE_MARKETABLE_TO_BBO: ProtocolFeature = ProtocolFeature::new("route marketable to BBO", server_versions::ADDITIONAL_ORDER_PARAMS_2);
+const SEEK_PRICE_IMPROVEMENT: ProtocolFeature = ProtocolFeature::new("seek price improvement", server_versions::ADDITIONAL_ORDER_PARAMS_2);
+const WHAT_IF_TYPE: ProtocolFeature = ProtocolFeature::new("what-if type", server_versions::ADDITIONAL_ORDER_PARAMS_2);
+const ATTACHED_ORDERS: ProtocolFeature = ProtocolFeature::new("attached orders", server_versions::ATTACHED_ORDERS);
+const CONDITIONS_INCLUDE_OVERNIGHT: ProtocolFeature =
+    ProtocolFeature::new("conditions include overnight", server_versions::CONDITIONS_INCLUDE_OVERNIGHT);
+const INCLUDE_EARLY: ProtocolFeature = ProtocolFeature::new("include early", server_versions::EARLY_SESSION);
+const CONDITIONS_INCLUDE_EARLY: ProtocolFeature = ProtocolFeature::new("conditions include early", server_versions::EARLY_SESSION);
+
+/// Rejects `order` when it uses a field `server_version` does not support.
+fn verify_order(server_version: i32, order: &Order) -> Result<(), Error> {
+    if order.hedge_max_size.is_some() {
+        check_version(server_version, HEDGE_MAX_SIZE)?;
     }
 
-    if contract.delta_neutral_contract.is_some() {
-        client.check_version(server_versions::DELTA_NEUTRAL, "It does not support delta-neutral orders")?
+    // Mirrors C# `ValidateOrderParameters`; the encoder sends each flag only when set.
+    if order.deactivate {
+        check_version(server_version, DEACTIVATE)?;
     }
 
-    if contract.contract_id > 0 {
-        client.check_version(server_versions::PLACE_ORDER_CONID, "It does not support contract_id parameter")?
+    if order.post_only {
+        check_version(server_version, POST_ONLY)?;
     }
 
-    if contract.security_id_type.is_some() || !contract.security_id.is_empty() {
-        client.check_version(server_versions::SEC_ID_TYPE, "It does not support sec_id_type and sec_id parameters")?
+    if order.allow_pre_open {
+        check_version(server_version, ALLOW_PRE_OPEN)?;
     }
 
-    if contract.combo_legs.iter().any(|combo_leg| combo_leg.exempt_code != -1) {
-        client.check_version(server_versions::SSHORTX, "It does not support exempt_code parameter")?
+    if order.ignore_open_auction {
+        check_version(server_version, IGNORE_OPEN_AUCTION)?;
     }
 
-    if !contract.trading_class.is_empty() {
-        client.check_version(
-            server_versions::TRADING_CLASS,
-            "It does not support trading_class parameters in place_order",
-        )?
+    // Tri-state: `Some(false)` is sent too, so it is gated.
+    if order.route_marketable_to_bbo.is_some() {
+        check_version(server_version, ROUTE_MARKETABLE_TO_BBO)?;
+    }
+
+    if order.seek_price_improvement.is_some() {
+        check_version(server_version, SEEK_PRICE_IMPROVEMENT)?;
+    }
+
+    if order.what_if_type.is_some() {
+        check_version(server_version, WHAT_IF_TYPE)?;
+    }
+
+    if order.preset_stop_loss_order_id.is_some() || order.preset_profit_taker_order_id.is_some() {
+        check_version(server_version, ATTACHED_ORDERS)?;
+    }
+
+    if order.conditions_include_overnight {
+        check_version(server_version, CONDITIONS_INCLUDE_OVERNIGHT)?;
+    }
+
+    if order.include_early {
+        check_version(server_version, INCLUDE_EARLY)?;
+    }
+
+    if order.conditions_include_early {
+        check_version(server_version, CONDITIONS_INCLUDE_EARLY)?;
     }
 
     Ok(())
 }
+
+/// Rejects `order` when its `ext_operator` is one TWS rejects ([`verify_ext_operator`]).
+pub(crate) fn verify_order_ext_operator(order: &Order) -> Result<(), Error> {
+    verify_ext_operator("Order::ext_operator", &order.ext_operator)
+}
+
+/// Rejects `order_cancel` when its `ext_operator` is one TWS rejects ([`verify_ext_operator`]).
+pub(crate) fn verify_order_cancel(order_cancel: &OrderCancel) -> Result<(), Error> {
+    verify_ext_operator("OrderCancel::ext_operator", &order_cancel.ext_operator)
+}
+
+/// Longest `ext_operator` the client accepts (TWS also takes 65+; see [`verify_ext_operator`]).
+const EXT_OPERATOR_MAX_LEN: usize = 16;
+
+/// Rejects an operator ID outside the set TWS accepts: 1–16 ASCII letters or
+/// digits, with [`ValidationError::InvalidField`]. Empty passes, since it is not sent.
+///
+/// On an order TWS rejects anything else with 201; on a cancel it never replies and
+/// the order sticks in `PendingCancel`. Probed on paper, server 226 (2026-11-14):
+/// see `docs/wire-facts/orders.md#ext_operator-and-manual_order_indicator-on-orders-and-cancels`.
+/// TWS also accepts 65+ letters and digits, but this function rejects those too.
+fn verify_ext_operator(field: &'static str, value: &str) -> Result<(), Error> {
+    if value.is_empty() || (value.len() <= EXT_OPERATOR_MAX_LEN && value.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return Ok(());
+    }
+    Err(ValidationError::InvalidField {
+        field,
+        value: value.to_owned(),
+        reason: format!("TWS accepts 1-{EXT_OPERATOR_MAX_LEN} ASCII letters or digits"),
+    }
+    .into())
+}
+
+#[cfg(test)]
+#[path = "verify_tests.rs"]
+mod tests;

@@ -2,6 +2,24 @@
 
 Thank you for your interest in contributing! This guide will help you get started.
 
+## Table of Contents
+
+- [Important: Feature Flags](#important-feature-flags)
+- [Quick Start](#quick-start)
+- [Contribution Flow](#contribution-flow)
+- [Branches](#branches)
+- [Development Setup](#development-setup)
+- [Making Changes](#making-changes)
+- [Testing](#testing)
+- [Code Style](#code-style)
+- [Submitting Pull Requests](#submitting-pull-requests)
+- [Documentation](#documentation)
+- [Advanced Topics](#advanced-topics)
+- [Domain Type Pattern](#domain-type-pattern)
+- [Troubleshooting](#troubleshooting)
+- [Getting Help](#getting-help)
+- [Creating Releases](#creating-releases)
+
 ## Important: Feature Flags
 
 `rust-ibapi` enables the asynchronous client by default.
@@ -23,16 +41,7 @@ Run commands for every configuration that your change touches (default async, sy
    cargo test --all-features           # async + blocking
    ```
 4. **Make** your changes
-5. **Verify** all modes work:
-   ```bash
-   cargo test
-   cargo test --no-default-features --features sync
-   cargo test --all-features
-   cargo clippy
-   cargo clippy --no-default-features --features sync
-   cargo clippy --all-features
-   cargo fmt
-   ```
+5. **Run** the [checks](#before-submitting)
 6. **Submit** a pull request
 
 ## Contribution Flow
@@ -43,26 +52,19 @@ graph TD
     Clone[2. Clone Your Fork]
     Branch[3. Create Feature Branch]
     Code[4. Make Changes]
-    TestSync[5a. Test Sync Mode<br/>cargo test --features sync]
-    TestAsync[5b. Test Async Mode<br/>cargo test --features async]
-    Clippy[6. Run Clippy<br/>Both modes]
-    Format[7. Format Code<br/>cargo fmt]
-    Commit[8. Commit Changes]
-    Push[9. Push to Fork]
-    PR[10. Create Pull Request]
-    CI[11. CI Checks Pass]
-    Review[12. Code Review]
-    Merge[13. Merge!]
+    Checks[5. Run the Checks<br/>fmt, clippy, doc, just test, examples]
+    Commit[6. Commit Changes]
+    Push[7. Push to Fork]
+    PR[8. Create Pull Request]
+    CI[9. CI Checks Pass]
+    Review[10. Code Review]
+    Merge[11. Merge!]
     
     Fork --> Clone
     Clone --> Branch
     Branch --> Code
-    Code --> TestSync
-    Code --> TestAsync
-    TestSync --> Clippy
-    TestAsync --> Clippy
-    Clippy --> Format
-    Format --> Commit
+    Code --> Checks
+    Checks --> Commit
     Commit --> Push
     Push --> PR
     PR --> CI
@@ -71,30 +73,19 @@ graph TD
     
     style Fork fill:#e3f2fd
     style Merge fill:#c8e6c9
-    style TestSync fill:#fff9c4
-    style TestAsync fill:#fff9c4
+    style Checks fill:#fff9c4
 ```
 
 ## Branches
 
 | Branch | Purpose |
 |--------|---------|
-| `main` | Active development (next major release) |
-| `v2-stable` | Maintenance branch for v2.x releases |
-| `v1-stable` | Maintenance branch for v1.x releases |
+| `main` | 6.x: minors and patches; no breaking changes |
+| `release/7.x` | Breaking changes for 7.0; target it, not `main`, for a breaking PR |
+| `release/5.x` | 5.x releases; critical fixes only |
+| `v2-stable`, `v1-stable` | Not maintained |
 
-Bug fixes and security patches for older releases should target the appropriate stable branch.
-
-## Table of Contents
-
-- [Branches](#branches)
-- [Development Setup](#development-setup)
-- [Making Changes](#making-changes)
-- [Testing](#testing)
-- [Code Style](#code-style)
-- [Submitting Pull Requests](#submitting-pull-requests)
-- [Documentation](#documentation)
-- [Advanced Topics](#advanced-topics)
+Which releases get fixes is in [Supported Versions](README.md#supported-versions).
 
 ## Development Setup
 
@@ -109,11 +100,11 @@ Bug fixes and security patches for older releases should target the appropriate 
 3. Fork and clone the repository
 4. Verify your environment works with both features:
    ```bash
-   # Test sync mode
-   cargo test --features sync
+   # Test async (the default)
+   cargo test
    
-   # Test async mode
-   cargo test --features async
+   # Test sync-only
+   cargo test --no-default-features --features sync
    ```
 
 ### Recommended IDE Setup
@@ -132,18 +123,7 @@ Bug fixes and security patches for older releases should target the appropriate 
 
 2. Make your changes following our [code style guidelines](docs/code-style.md)
 
-3. Test both feature modes:
-   ```bash
-   cargo test --features sync
-   cargo test --features async
-   ```
-
-4. Run quality checks:
-   ```bash
-   cargo fmt
-   cargo clippy --features sync -- -D warnings
-   cargo clippy --features async -- -D warnings
-   ```
+3. Run the [checks](#before-submitting)
 
 ### Common Tasks
 
@@ -156,22 +136,19 @@ Bug fixes and security patches for older releases should target the appropriate 
 
 ### Running Tests
 
-Always test both sync and async modes:
+`just test` runs the suite once per feature configuration (default async, sync-only, and
+`--all-features`). The full set of checks is under [Before Submitting](#before-submitting).
 
 ```bash
-# Run all tests for both modes
-cargo test --features sync
-cargo test --features async
-
 # Run specific test
-cargo test test_name --features sync
-cargo test test_name --features async
+cargo test test_name
+cargo test test_name --no-default-features --features sync
 
 # Run with output
-cargo test --features sync -- --nocapture
+cargo test --no-default-features --features sync -- --nocapture
 
-# Generate coverage report (covers sync + async in one run)
-cargo llvm-cov --all-features --html --open
+# Coverage report, sync + async in one run (nightly toolchain)
+just cover
 ```
 
 ### Writing Tests
@@ -183,10 +160,10 @@ cargo llvm-cov --all-features --html --open
 
 ### Integration Testing
 
-The project uses a MockGateway for integration tests:
-- Tests real TCP connections
-- Verifies protocol correctness
-- Ensures sync/async parity
+Integration tests live in the `integration/` crates and run against a live IB Gateway or TWS,
+preferably a paper account. They are outside the default workspace members, so `cargo test`
+does not build them. See [Integration Tests](docs/integration-tests.md) and
+[integration/README.md](integration/README.md).
 
 ## Code Style
 
@@ -223,34 +200,71 @@ See [Code Style Guidelines](docs/code-style.md) for more details.
 
 ### Before Submitting
 
-1. **Test every mode you touched** - default async, sync-only, and combined (`--all-features`) when relevant
-2. **Run quality checks**:
+1. **Run the checks.** CI runs the same ones, once per feature configuration:
    ```bash
    cargo fmt --check
-   cargo clippy --features sync -- -D warnings
-   cargo clippy --features async -- -D warnings
+
+   cargo clippy --all-targets -- -D warnings
+   cargo clippy --all-targets --no-default-features --features sync -- -D warnings
+   cargo clippy --all-targets --all-features -- -D warnings
+
+   # Broken intra-doc links; `cargo test --doc` misses these
+   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features --features sync
+   RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
+   just test
+
+   # Examples are not compiled by the tests
+   cargo build --examples
+   cargo build --examples --no-default-features --features sync
+   cargo build --examples --all-features
    ```
-3. **Update documentation** if needed
-4. **Add tests** for new functionality
-5. **Check coverage** hasn't decreased significantly
+   If you changed a public signature, an encoder or decoder, or `Subscription`, also build the
+   integration crates, which no CI job builds:
+   ```bash
+   cargo build -p ibapi-integration-sync --tests
+   cargo build -p ibapi-integration-async --tests
+   ```
+2. **Update documentation** if needed, and add a `CHANGELOG.md` entry under `## [Unreleased]`
+   for a change users would notice
+3. **Add tests** for new functionality; new `pub` functions need one
+   ([coverage floor](docs/rules/testing/coverage-floor.md))
+
+### Splitting a change
+
+Keep each PR to one change a reviewer can judge on its own. When a change grows past that,
+split it:
+
+- **Prefer PRs that merge independently.** Each one builds, passes CI and is useful even if
+  the others never land, so CI runs on all of them and they can be reviewed in any order.
+- **Stack only when a later PR needs an earlier one's code**, such as a new helper and the
+  callers that use it. From a fork, a PR can only target a branch in this repository, so open
+  the later PR against the same branch as the first; it carries the earlier PR's commits until
+  that one merges. Start its description with "Depends on #N" and name the commits to review.
+- **Keep unrelated work out.** A refactor, rename or cleanup the change doesn't need goes in
+  its own PR, so the real diff isn't buried.
+- **Move callers before restricting an API.** One PR migrates the callers; the next narrows or
+  removes the item ([restrict after callers](docs/rules/workflow/restrict-after-callers.md)).
 
 ### Pull Request Process
 
 1. Push your branch to your fork
-2. Create a pull request against the `main` branch
-3. Fill out the PR template with:
-   - Description of changes
-   - Testing performed
-   - Any breaking changes
+2. Create a pull request against `main`, or against `release/7.x` for a breaking change
+   ([Branches](#branches))
+3. In the description, say:
+   - Why the change is needed, then what it does
+   - How you tested it (which checks, or a run against a gateway)
+   - Any breaking change, with a before/after example
 4. Wait for CI checks to pass
 5. Address review feedback
 6. Once approved, your PR will be merged
 
 ### Commit Messages
 
-- Use clear, descriptive commit messages
-- Start with a verb (Add, Fix, Update, Remove)
-- Reference issues when applicable: "Fix #123: Description"
+- Prefix the subject with the area it touches, in lowercase: `contracts: add
+  ContractDetails::last_trade_date_time`, `docs: wire facts for market depth`
+- Say what changed and why; reference issues as `#123`
 
 ## Documentation
 
@@ -320,16 +334,15 @@ This pattern provides:
 
 ```bash
 # Enable debug logging
-RUST_LOG=debug cargo run --features sync --example example_name
+RUST_LOG=debug cargo run --no-default-features --features sync --example example_name
 
 # Record TWS messages for debugging
-IBAPI_RECORDING_DIR=/tmp/tws-messages cargo run --features sync --example example_name
+IBAPI_RECORDING_DIR=/tmp/tws-messages cargo run --no-default-features --features sync --example example_name
 ```
 
 ### Common Issues
 
-- **"no feature specified"** - If you disabled default features, add `--features sync` or `--features async`
-- **"mutually exclusive features"** - Update to the latest `main`; older commits required choosing only one feature
+- **"You must enable at least one of the 'sync' or 'async' features"** - `--no-default-features` drops the async client; add `--features sync` or `--features async` after it
 - **Tests failing** - Ensure you're running the suite for every relevant feature combination
 - **Clippy warnings** - Run clippy for default, sync-only, and `--all-features`
 
@@ -346,12 +359,14 @@ For detailed solutions, see the [Troubleshooting Guide](docs/troubleshooting.md)
 
 For maintainers creating new releases:
 
-1. Update version in `Cargo.toml`
-2. Run all tests and checks
-3. Create and push version tag
-4. Create GitHub release
+1. Bump PR: `Cargo.toml` version, date the `[Unreleased]` section of `CHANGELOG.md`, update
+   install snippets in `README.md` and `docs/`
+2. Squash-merge once CI is green
+3. Annotated tag on the squash commit: `git tag -a vX.Y.Z <sha> -m "Release X.Y.Z"`, push it
+4. Publish the GitHub release
 5. Publish to crates.io with `cargo publish`
 
-See the full release process in the advanced documentation.
+The full procedure, including the changelog audit and release-notes format, is the `/release`
+Claude Code skill in [`.claude/skills/release`](.claude/skills/release/SKILL.md).
 
 Thank you for contributing to rust-ibapi!
